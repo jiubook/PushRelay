@@ -390,6 +390,26 @@ class DrainTests(unittest.TestCase):
             finally:
                 pushrelay._release_drain_lock(handle)
 
+    @unittest.skipIf(pushrelay.fcntl is None, "需要 POSIX flock")
+    def test_sibling_inboxes_use_independent_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "inbox-a"
+            second = root / "inbox-b"
+            first.mkdir()
+            second.mkdir()
+            handle_a = pushrelay._acquire_drain_lock(first)
+            handle_b = pushrelay._acquire_drain_lock(second)
+            try:
+                self.assertIsNotNone(handle_a)
+                self.assertIsNotNone(handle_b)
+                self.assertTrue((root / ".inbox-a.pushrelay-drain.lock").exists())
+                self.assertTrue((root / ".inbox-b.pushrelay-drain.lock").exists())
+                self.assertIsNone(pushrelay._acquire_drain_lock(first))
+            finally:
+                pushrelay._release_drain_lock(handle_a)
+                pushrelay._release_drain_lock(handle_b)
+
     def test_invalid_utf8_moves_to_failed_and_continues(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox, sent, failed = self._dirs(tmp)
@@ -602,6 +622,36 @@ class CrontabTests(unittest.TestCase):
                 {"jobs": [
                     {"name": "news-a", "cron": "*/2 * * * *", "type": "inbox", "group": "news"},
                     {"name": "news-b", "cron": "*/3 * * * *", "type": "inbox", "group": "news"},
+                ]},
+            )
+            crontab = pushrelay.build_crontab(jobs_path, "/data/config.json")
+        self.assertEqual(len(crontab.splitlines()), 2)
+
+    def test_build_crontab_rejects_relative_and_absolute_same_inbox_for_different_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news", "cron": "*/2 * * * *", "type": "inbox", "group": "news",
+                     "inbox": "queue"},
+                    {"name": "other", "cron": "*/3 * * * *", "type": "inbox", "group": "other",
+                     "inbox": "/srv/app/queue"},
+                ]},
+            )
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.build_crontab(jobs_path, "/data/config.json", workdir="/srv/app")
+
+    def test_build_crontab_allows_relative_and_absolute_same_inbox_for_same_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news-a", "cron": "*/2 * * * *", "type": "inbox", "group": "news",
+                     "inbox": "queue"},
+                    {"name": "news-b", "cron": "*/3 * * * *", "type": "inbox", "group": "news",
+                     "inbox": "/app/queue"},
                 ]},
             )
             crontab = pushrelay.build_crontab(jobs_path, "/data/config.json")

@@ -285,7 +285,9 @@ def _acquire_drain_lock(inbox_dir):
     """
     if fcntl is None:
         return _NO_LOCK
-    lock_path = Path(inbox_dir).resolve().parent / ".pushrelay-drain.lock"
+    inbox = Path(inbox_dir).resolve()
+    lock_name = f".{inbox.name}.pushrelay-drain.lock" if inbox.name else ".pushrelay-drain.lock"
+    lock_path = inbox.parent / lock_name
     try:
         handle = open(lock_path, "a+", encoding="utf-8")
     except OSError as exc:
@@ -422,12 +424,12 @@ def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_
         _release_drain_lock(lock)
 
 
-def _normalize_job_path(value):
-    """规范化 jobs.json 中的目录路径，用于判断两个任务是否指向同一个 inbox。"""
+def _normalize_job_path(value, workdir):
+    """按命令的 workdir 解析 jobs.json 中的目录路径，用于判断两个任务是否指向同一 inbox。"""
     text = str(value)
-    if text.startswith("/"):
-        return posixpath.normpath(text)
-    return os.path.normcase(os.path.normpath(text))
+    if not text.startswith("/"):
+        text = posixpath.join(str(workdir), text)
+    return posixpath.normpath(text)
 
 
 def build_crontab(jobs_path, config_path, *, python=sys.executable,
@@ -501,7 +503,7 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
             if not math.isfinite(interval):
                 raise PushError(f"jobs[{index}] ({name}) 的 interval 必须是有限数")
 
-            inbox_key = _normalize_job_path(inbox)
+            inbox_key = _normalize_job_path(inbox, workdir)
             owner = inbox_owners.get(inbox_key)
             if owner is not None and owner != str(group):
                 raise PushError(

@@ -657,6 +657,54 @@ class CrontabTests(unittest.TestCase):
             crontab = pushrelay.build_crontab(jobs_path, "/data/config.json")
         self.assertEqual(len(crontab.splitlines()), 2)
 
+    def test_build_crontab_rejects_inbox_job_with_message_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [{
+                    "name": "legacy", "cron": "0 8 * * *", "type": "inbox", "group": "daily",
+                    "messageFile": "messages/morning.txt",
+                }]},
+            )
+            with self.assertRaises(pushrelay.PushError) as ctx:
+                pushrelay.build_crontab(jobs_path, "/data/config.json")
+            self.assertIn("messageFile", str(ctx.exception))
+
+    def test_build_crontab_rejects_symlink_alias_for_different_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inbox = tmp_path / "inbox"
+            inbox.mkdir()
+            alias = tmp_path / "alias"
+            try:
+                os.symlink(inbox, alias, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"无法创建目录符号链接: {exc}")
+            jobs_path = tmp_path / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news", "cron": "*/2 * * * *", "type": "inbox", "group": "news",
+                     "inbox": str(inbox)},
+                    {"name": "other", "cron": "*/3 * * * *", "type": "inbox", "group": "other",
+                     "inbox": str(alias)},
+                ]},
+            )
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.build_crontab(jobs_path, "/data/config.json")
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news-a", "cron": "*/2 * * * *", "type": "inbox", "group": "news",
+                     "inbox": str(inbox)},
+                    {"name": "news-b", "cron": "*/3 * * * *", "type": "inbox", "group": "news",
+                     "inbox": str(alias)},
+                ]},
+            )
+            crontab = pushrelay.build_crontab(jobs_path, "/data/config.json")
+            self.assertEqual(len(crontab.splitlines()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

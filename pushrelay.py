@@ -10,7 +10,6 @@ import argparse
 import json
 import math
 import os
-import posixpath
 import re
 import shlex
 import stat
@@ -425,11 +424,11 @@ def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_
 
 
 def _normalize_job_path(value, workdir):
-    """按命令的 workdir 解析 jobs.json 中的目录路径，用于判断两个任务是否指向同一 inbox。"""
+    """按命令的 workdir 解析 jobs.json 中的目录路径并解析符号链接，用于判断是否指向同一 inbox。"""
     text = str(value)
-    if not text.startswith("/"):
-        text = posixpath.join(str(workdir), text)
-    return posixpath.normpath(text)
+    if not os.path.isabs(text):
+        text = os.path.join(str(workdir), text)
+    return os.path.realpath(text)
 
 
 def build_crontab(jobs_path, config_path, *, python=sys.executable,
@@ -490,6 +489,11 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
                 f">> /proc/1/fd/1 2>&1"
             )
         elif job_type == "inbox":
+            if job.get("messageFile"):
+                raise PushError(
+                    f"jobs[{index}] ({name}) 同时指定了 type=inbox 与 messageFile，意图不明确；"
+                    "请删除 messageFile 或显式改为 type=message"
+                )
             inbox = str(job.get("inbox") or DEFAULT_INBOX_DIR)
             sent = str(job.get("sent") or DEFAULT_SENT_DIR)
             failed = str(job.get("failed") or DEFAULT_FAILED_DIR)

@@ -8,3 +8,5 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./data:/data
+      # MCTTK 写入的群推送文本（同机部署；路径按两个项目的相对位置调整）
+      - ../MCTTK/output/notify:/notify

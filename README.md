@@ -79,11 +79,17 @@ data/
 - `"type": "inbox"` 是 inbox 扫描任务，上面这些 `inbox` / `sent` / `failed` / `limit` / `interval`
   都可省略，省略时用默认值（`/notify/inbox`、`/notify/sent`、`/notify/failed`、`5`、`1`）。
 - `limit`: 单次最多发送条数（`0` = 不限）；`interval`: 相邻两条之间的等待秒数。
+- 同一个 inbox 只能绑定一个 `group`：不同群请使用各自独立的 `inbox` / `sent` / `failed` 目录。
+  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务；多个队列也不要共用 `sent` / `failed` 目录，
+  避免并发归档同名文件时互相覆盖。
+- `limit: 0` 会一次发完所有积压，批次耗时可能超过 access_token 有效期（约 2 小时），
+  导致后续消息因 token 过期进入 `failed/`；建议保持有限的 `limit` 分批发送。
 
 > 凭据也可用环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET` 覆盖配置文件中的值。
 >
-> 生产者约定：写入方需先把内容写到以 `.` 开头的临时文件，写完后原子重命名为 `.txt`，
-> 避免 `drain` 读到半写文件；`drain` 会跳过符号链接与 `.` 开头的文件。
+> 生产者约定：写入方需先把内容写到以 `.` 开头的临时文件，写完后原子重命名为唯一的 `.txt` 文件名，
+> 避免 `drain` 读到半写文件；不得覆盖已存在的同名 inbox 文件——`drain` 读取后按原路径归档，
+> 同名覆盖会把未发送的新内容一并归档。`drain` 会跳过符号链接与 `.` 开头的文件。
 
 ## 部署（Docker Compose）
 
@@ -117,6 +123,18 @@ docker logs -f pushrelay
 docker build -t pushrelay:latest .
 docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "${PWD}/data:/data" -v "${PWD}/../MCTTK/output/notify:/notify" pushrelay:latest
 ```
+
+### 回滚注意
+
+旧版本不识别 `"type": "inbox"` 任务；若 `data/jobs.json` 仍保留 inbox 任务就直接切回旧镜像，
+旧版 `crontab` 生成会失败，`entrypoint.sh` 直接退出，连原有 `message` 任务也不会执行。
+
+回滚顺序：
+
+1. 暂停定时与手动 `drain`，确认没有正在进行的消费；
+2. 从 `data/jobs.json` 删除 `"type": "inbox"` 任务（或换回只含 `message` 任务的旧配置）；
+3. 切回旧镜像，确认容器启动且 crontab 已重新安装、原有任务恢复；
+4. `inbox/` 中尚未发送的文件不会自动迁移，按需人工核对或移回。
 
 ## 手动调用
 

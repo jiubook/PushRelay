@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -421,6 +422,14 @@ def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_
         _release_drain_lock(lock)
 
 
+def _normalize_job_path(value):
+    """规范化 jobs.json 中的目录路径，用于判断两个任务是否指向同一个 inbox。"""
+    text = str(value)
+    if text.startswith("/"):
+        return posixpath.normpath(text)
+    return os.path.normcase(os.path.normpath(text))
+
+
 def build_crontab(jobs_path, config_path, *, python=sys.executable,
                   script_path="/app/pushrelay.py", workdir="/app"):
     """把 jobs.json 展开为 busybox crond 可用的 crontab 行。"""
@@ -446,6 +455,7 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
 
     base = jobs_file.resolve().parent
     lines = []
+    inbox_owners = {}
     for index, job in enumerate(data["jobs"]):
         if not isinstance(job, dict):
             raise PushError(f"jobs[{index}] 必须是对象")
@@ -490,6 +500,15 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
                 raise PushError(f"jobs[{index}] ({name}) 的 limit/interval 不能为负")
             if not math.isfinite(interval):
                 raise PushError(f"jobs[{index}] ({name}) 的 interval 必须是有限数")
+
+            inbox_key = _normalize_job_path(inbox)
+            owner = inbox_owners.get(inbox_key)
+            if owner is not None and owner != str(group):
+                raise PushError(
+                    f"jobs[{index}] ({name}) 的 inbox {inbox} 已被群 {owner} 绑定，"
+                    f"不能再配给群 {group}；不同群请使用独立目录"
+                )
+            inbox_owners[inbox_key] = str(group)
 
             command = (
                 f"cd {shlex.quote(str(workdir))} && "

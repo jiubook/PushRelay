@@ -579,6 +579,34 @@ class CrontabTests(unittest.TestCase):
             with self.assertRaises(pushrelay.PushError):
                 pushrelay.build_crontab(jobs_path, "/data/config.json")
 
+    def test_build_crontab_rejects_shared_inbox_for_different_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news", "cron": "*/2 * * * *", "type": "inbox", "group": "news"},
+                    {"name": "other", "cron": "*/3 * * * *", "type": "inbox", "group": "other",
+                     "inbox": "/notify/inbox/"},
+                ]},
+            )
+            with self.assertRaises(pushrelay.PushError) as ctx:
+                pushrelay.build_crontab(jobs_path, "/data/config.json")
+            self.assertIn("/notify/inbox", str(ctx.exception))
+
+    def test_build_crontab_allows_shared_inbox_for_same_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news-a", "cron": "*/2 * * * *", "type": "inbox", "group": "news"},
+                    {"name": "news-b", "cron": "*/3 * * * *", "type": "inbox", "group": "news"},
+                ]},
+            )
+            crontab = pushrelay.build_crontab(jobs_path, "/data/config.json")
+        self.assertEqual(len(crontab.splitlines()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

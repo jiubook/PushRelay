@@ -11,6 +11,8 @@
 - 主动发送纯文本群消息（`msg_type=0`）
 - 扫描共享目录 inbox 逐条发送并归档（`drain` 子命令）：发送成功移入 `sent/`，业务错误移入 `failed/`，
   网络错误留在 `inbox/` 等下一轮重试；单次条数与间隔可配置
+- `drain` 用文件锁互斥（锁文件为 inbox 同级目录的 `.pushrelay-drain.lock`），重叠的定时/手动调用会跳过；
+  跳过符号链接，非 UTF-8 或空文件移入 `failed/`，归档重名时加时间戳后缀不覆盖历史文件
 - 容器内 busybox `crond` 定时（`TZ=Asia/Shanghai`）
 - `--dry-run` 只打印请求结构、不联网、不打印凭据
 - 仅对网络错误 / HTTP 429 / 5xx 有限重试；业务 `err_code` 原样输出并失败退出
@@ -79,6 +81,9 @@ data/
 - `limit`: 单次最多发送条数（`0` = 不限）；`interval`: 相邻两条之间的等待秒数。
 
 > 凭据也可用环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET` 覆盖配置文件中的值。
+>
+> 生产者约定：写入方需先把内容写到以 `.` 开头的临时文件，写完后原子重命名为 `.txt`，
+> 避免 `drain` 读到半写文件；`drain` 会跳过符号链接与 `.` 开头的文件。
 
 ## 部署（Docker Compose）
 

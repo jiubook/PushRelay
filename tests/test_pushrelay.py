@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -320,6 +320,176 @@ class DrainTests(unittest.TestCase):
             self.assertFalse(sent.exists())
             self.assertFalse(failed.exists())
 
+    def test_symlink_in_inbox_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            secret = Path(tmp) / "secret.txt"
+            secret.write_text("SECRET-VALUE", encoding="utf-8")
+            link = inbox / "leak.txt"
+            try:
+                link.symlink_to(secret)
+            except (OSError, NotImplementedError):
+                self.skipTest("当前环境不支持符号链接")
+            with mock.patch.object(
+                pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
+            ):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload", side_effect=AssertionError("不应发送")
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        stats = pushrelay.drain_inbox(
+                            "app", "secret", "G1", inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats["total"], 0)
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(sent.exists())
+
+    def test_concurrent_drain_skips_when_lock_busy(self):
+        class BusyFcntl:
+            LOCK_EX = 2
+            LOCK_NB = 4
+            LOCK_UN = 8
+
+            @staticmethod
+            def flock(fd, op):
+                raise OSError("lock held")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("a", encoding="utf-8")
+            with mock.patch.object(pushrelay, "fcntl", BusyFcntl()):
+                with mock.patch.object(
+                    pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
+                ):
+                    with mock.patch.object(
+                        pushrelay, "_send_group_payload", side_effect=AssertionError("不应发送")
+                    ):
+                        stats = pushrelay.drain_inbox(
+                            "app", "secret", "G1", inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertTrue(stats.get("skipped"))
+            self.assertTrue((inbox / "a.txt").exists())
+
+    @unittest.skipIf(pushrelay.fcntl is None, "需要 POSIX flock")
+    def test_real_flock_blocks_second_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("a", encoding="utf-8")
+            handle = pushrelay._acquire_drain_lock(inbox)
+            try:
+                with mock.patch.object(
+                    pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
+                ):
+                    stats = pushrelay.drain_inbox(
+                        "app", "secret", "G1", inbox_dir=str(inbox),
+                        sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                    )
+                self.assertTrue(stats.get("skipped"))
+            finally:
+                pushrelay._release_drain_lock(handle)
+
+    def test_invalid_utf8_moves_to_failed_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_bytes(b"\xff\xfe")
+            (inbox / "b.txt").write_text("ok", encoding="utf-8")
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload", return_value={"id": "m", "timestamp": "t"}
+                ) as send:
+                    stats = pushrelay.drain_inbox(
+                        "app", "secret", "G1", inbox_dir=str(inbox),
+                        sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                    )
+            self.assertEqual(stats, {"total": 2, "sent": 1, "failed": 1, "deferred": 0})
+            self.assertEqual([path.name for path in failed.iterdir()], ["a.txt"])
+            self.assertEqual([path.name for path in sent.iterdir()], ["b.txt"])
+            self.assertEqual(send.call_count, 1)
+
+    def test_interval_applied_after_failed_send(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("a", encoding="utf-8")
+            (inbox / "b.txt").write_text("b", encoding="utf-8")
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay,
+                    "_send_group_payload",
+                    side_effect=[pushrelay.PushError("bad", err_code=40034105),
+                                 {"id": "m", "timestamp": "t"}],
+                ):
+                    with mock.patch.object(pushrelay.time, "sleep") as sleep:
+                        stats = pushrelay.drain_inbox(
+                            "app", "secret", "G1", inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=2.5,
+                        )
+            self.assertEqual(stats["sent"], 1)
+            self.assertEqual(stats["failed"], 1)
+            self.assertEqual(sleep.call_args_list, [mock.call(2.5)])
+
+    def test_non_finite_interval_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(pushrelay.PushError):
+                    pushrelay.drain_inbox(
+                        "app", "secret", "G1", inbox_dir=str(inbox),
+                        sent_dir=str(sent), failed_dir=str(failed), interval=bad,
+                    )
+
+    def test_archive_collision_does_not_overwrite_existing_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            sent.mkdir()
+            (sent / "a.txt").write_text("old", encoding="utf-8")
+            (inbox / "a.txt").write_text("new msg", encoding="utf-8")
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload", return_value={"id": "m", "timestamp": "t"}
+                ):
+                    stats = pushrelay.drain_inbox(
+                        "app", "secret", "G1", inbox_dir=str(inbox),
+                        sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                    )
+            self.assertEqual(stats["sent"], 1)
+            self.assertEqual((sent / "a.txt").read_text(encoding="utf-8"), "old")
+            archived = [path for path in sent.iterdir() if path.name != "a.txt"]
+            self.assertEqual(len(archived), 1)
+            self.assertEqual(archived[0].read_text(encoding="utf-8"), "new msg")
+
+    def test_same_inbox_and_archive_dir_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.drain_inbox(
+                    "app", "secret", "G1", inbox_dir=str(inbox),
+                    sent_dir=str(inbox), failed_dir=str(failed),
+                )
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.drain_inbox(
+                    "app", "secret", "G1", inbox_dir=str(inbox),
+                    sent_dir=str(sent), failed_dir=str(inbox),
+                )
+
+    def test_dry_run_skips_empty_file_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text(" \n", encoding="utf-8")
+            (inbox / "b.txt").write_text("hello", encoding="utf-8")
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                stats = pushrelay.drain_inbox(
+                    "app", "secret", "G1", inbox_dir=str(inbox), sent_dir=str(sent),
+                    failed_dir=str(failed), dry_run=True,
+                )
+            self.assertEqual(stats["total"], 2)
+            self.assertIn("hello", out.getvalue())
+            self.assertEqual(out.getvalue().count('"method": "POST"'), 1)
+            self.assertIn("消息内容为空", err.getvalue())
+
 class CrontabTests(unittest.TestCase):
     def test_build_crontab_uses_absolute_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -392,6 +562,19 @@ class CrontabTests(unittest.TestCase):
             write_json(
                 jobs_path,
                 {"jobs": [{"name": "bad", "cron": "0 8 * * *", "type": "weird", "group": "news"}]},
+            )
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.build_crontab(jobs_path, "/data/config.json")
+
+    def test_build_crontab_rejects_non_finite_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs_path = Path(tmp) / "jobs.json"
+            write_json(
+                jobs_path,
+                {"jobs": [{
+                    "name": "news", "cron": "*/2 * * * *", "type": "inbox", "group": "news",
+                    "interval": float("inf"),
+                }]},
             )
             with self.assertRaises(pushrelay.PushError):
                 pushrelay.build_crontab(jobs_path, "/data/config.json")

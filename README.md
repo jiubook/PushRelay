@@ -80,12 +80,14 @@ data/
   都可省略，省略时用默认值（`/notify/inbox`、`/notify/sent`、`/notify/failed`、`5`、`1`）。
 - `limit`: 单次最多发送条数（`0` = 不限）；`interval`: 相邻两条之间的等待秒数。
 - 同一个 inbox 只能绑定一个 `group`：不同群请使用各自独立的 `inbox` / `sent` / `failed` 目录。
-  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务（相对路径按命令的 `workdir` 解析后比较）；
+  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务（相对路径按命令的 `workdir` 解析，并解析符号链接后比较）；
   多个队列也不要共用 `sent` / `failed` 目录，避免并发归档同名文件时互相覆盖。
-- 修改 `config.json` 中群名称对应的 QQ 群会影响 inbox 中所有待发/待重试文件；变更前请先确认 inbox 为空，
-  或在维护窗口操作。
-- `limit: 0` 会一次发完所有积压，批次耗时可能超过 access_token 有效期（约 2 小时），
-  导致后续消息因 token 过期进入 `failed/`；建议保持有限的 `limit` 分批发送。
+- 修改 `config.json` 中群名称对应的 QQ 群会影响同一 inbox 的全部文件（包括待重试文件）以及仍持有旧映射的
+  `drain` 进程。变更前先停止定时任务并确认所有 `drain` 进程已退出（例如 `docker compose stop pushrelay`，
+  再确认没有手动 `docker compose run`），然后修改映射并启动；不要只以 inbox 为空作为安全依据。
+- `limit: 0` 会一次发完所有积压；`limit` 较大或 `interval` 较长时，单批耗时也可能超过 access_token
+  有效期（约 2 小时），导致后续消息因 token 过期进入 `failed/`。建议保持较小的 `limit` 与 `interval`
+  （如默认 5 / 1 秒）分批发送。
 
 > 凭据也可用环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET` 覆盖配置文件中的值。
 >
@@ -134,7 +136,8 @@ docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "
 python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
 ```
 
-旧任务若带有未知的 `type` 取值，需先清理或显式改为 `"message"`，否则整份 crontab 生成失败、容器不会启动。
+旧任务若带有未知的 `type` 取值，或同时带 `"type": "inbox"` 与 `messageFile`，会被拒绝生成 crontab；
+升级前用上面的命令校验，并逐条核对生成的任务命令，确认原有文本任务仍生成 `send`、新队列任务生成 `drain`。
 
 旧版本不识别 `"type": "inbox"` 任务；若 `data/jobs.json` 仍保留 inbox 任务就直接切回旧镜像，
 旧版 `crontab` 生成会失败，`entrypoint.sh` 直接退出，连原有 `message` 任务也不会执行。

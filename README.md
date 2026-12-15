@@ -9,6 +9,8 @@
 ## 功能
 
 - 主动发送纯文本群消息（`msg_type=0`）
+- 扫描共享目录 inbox 逐条发送并归档（`drain` 子命令）：发送成功移入 `sent/`，业务错误移入 `failed/`，
+  网络错误留在 `inbox/` 等下一轮重试；单次条数与间隔可配置
 - 容器内 busybox `crond` 定时（`TZ=Asia/Shanghai`）
 - `--dry-run` 只打印请求结构、不联网、不打印凭据
 - 仅对网络错误 / HTTP 429 / 5xx 有限重试；业务 `err_code` 原样输出并失败退出
@@ -55,10 +57,26 @@ data/
       "cron": "0 8 * * *",
       "group": "daily",
       "messageFile": "messages/morning.txt"
+    },
+    {
+      "name": "news",
+      "cron": "*/2 * * * *",
+      "type": "inbox",
+      "group": "daily",
+      "inbox": "/notify/inbox",
+      "sent": "/notify/sent",
+      "failed": "/notify/failed",
+      "limit": 5,
+      "interval": 1
     }
   ]
 }
 ```
+
+- 不写 `type`（或写 `"message"`）就是原来的定时文本任务。
+- `"type": "inbox"` 是 inbox 扫描任务，上面这些 `inbox` / `sent` / `failed` / `limit` / `interval`
+  都可省略，省略时用默认值（`/notify/inbox`、`/notify/sent`、`/notify/failed`、`5`、`1`）。
+- `limit`: 单次最多发送条数（`0` = 不限）；`interval`: 相邻两条之间的等待秒数。
 
 > 凭据也可用环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET` 覆盖配置文件中的值。
 
@@ -71,7 +89,17 @@ Copy-Item examples\jobs.example.json data\jobs.json
 Copy-Item examples\messages\morning.txt data\messages\morning.txt
 ```
 
-把 `data/config.json` 里的占位符替换为真实值（不要提交到 git），然后：
+把 `data/config.json` 里的占位符替换为真实值（不要提交到 git）。
+
+`docker-compose.yml` 已把同机的 MCTTK 共享目录挂到容器内 `/notify`：
+
+```yaml
+volumes:
+  - ./data:/data
+  - ../MCTTK/output/notify:/notify
+```
+
+如果两个项目在 NAS 上的相对位置不同，按实际路径调整这一行。然后：
 
 ```powershell
 docker compose up -d --build
@@ -82,7 +110,7 @@ docker logs -f pushrelay
 
 ```powershell
 docker build -t pushrelay:latest .
-docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "${PWD}/data:/data" pushrelay:latest
+docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "${PWD}/data:/data" -v "${PWD}/../MCTTK/output/notify:/notify" pushrelay:latest
 ```
 
 ## 手动调用
@@ -93,6 +121,12 @@ docker compose run --rm pushrelay send --dry-run --group daily --text "hello"
 
 # 真实发送（有对外副作用，先确认）
 docker compose run --rm pushrelay send --group daily --text "hello"
+
+# 只预览 inbox：不联网、不移动文件
+docker compose run --rm pushrelay drain --dry-run --group daily
+
+# 手动消费一次 inbox（真实发送，有对外副作用）
+docker compose run --rm pushrelay drain --group daily --limit 5 --interval 1
 ```
 
 本地直接运行：
@@ -110,7 +144,7 @@ python pushrelay.py crontab --jobs examples\jobs.example.json --config data\conf
 | `40034101` | 机器人非群成员 | 先把机器人拉进群 |
 | `40034100` | 主动消息超过频控 | 降低频率（单群 20/qpm、1000/天） |
 | `40054002` | 机器人被禁言 | 等待解禁 |
-| `40054010` | 不允许发送 URL | 去掉消息中的链接 |
+| `40054010` | 不允许发送 URL | 去掉 `http://` / `https://` 协议头；实测不带协议头的 `bilibili.com/...` 可以发送 |
 
 ## 开发与验证
 

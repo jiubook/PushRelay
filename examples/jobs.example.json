@@ -5,6 +5,17 @@
       "cron": "0 8 * * *",
       "group": "daily",
       "messageFile": "messages/morning.txt"
+    },
+    {
+      "name": "news",
+      "cron": "*/2 * * * *",
+      "type": "inbox",
+      "group": "daily",
+      "inbox": "/notify/inbox",
+      "sent": "/notify/sent",
+      "failed": "/notify/failed",
+      "limit": 5,
+      "interval": 1
     }
   ]
 }

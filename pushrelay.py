@@ -21,6 +21,11 @@ from pathlib import Path
 API_BASE = "https://api.bot.qq.com"
 TOKEN_PATH = "/app/getAppAccessToken"
 DEFAULT_CONFIG = "/data/config.json"
+DEFAULT_INBOX_DIR = "/notify/inbox"
+DEFAULT_SENT_DIR = "/notify/sent"
+DEFAULT_FAILED_DIR = "/notify/failed"
+DEFAULT_DRAIN_LIMIT = 5
+DEFAULT_DRAIN_INTERVAL = 1.0
 DEFAULT_TIMEOUT = 15.0
 MAX_RETRIES = 2
 RETRY_BACKOFF = 1.0
@@ -175,11 +180,8 @@ def build_send_preview(group_openid, content):
     }
 
 
-def send_group_text(app_id, client_secret, group_openid, content, *, timeout=DEFAULT_TIMEOUT):
-    """向指定群发送一条主动纯文本消息。"""
-    if not content or not content.strip():
-        raise PushError("消息内容为空")
-    token, _expires_in = fetch_access_token(app_id, client_secret, timeout=timeout)
+def _send_group_payload(token, group_openid, content, *, timeout=DEFAULT_TIMEOUT):
+    """用已获取的 token 发送一条主动纯文本消息，避免批量发送时重复取 token。"""
     url = f"{API_BASE}/v2/groups/{urllib.parse.quote(group_openid, safe='')}/messages"
     payload = {"msg_type": 0, "content": content}
     headers = {
@@ -197,6 +199,111 @@ def send_group_text(app_id, client_secret, group_openid, content, *, timeout=DEF
     if status >= 400:
         raise PushError(f"发送失败: HTTP {status}")
     return data
+
+
+def send_group_text(app_id, client_secret, group_openid, content, *, timeout=DEFAULT_TIMEOUT):
+    """向指定群发送一条主动纯文本消息。"""
+    if not content or not content.strip():
+        raise PushError("消息内容为空")
+    token, _expires_in = fetch_access_token(app_id, client_secret, timeout=timeout)
+    return _send_group_payload(token, group_openid, content, timeout=timeout)
+
+
+def _move_file(src, dest_dir):
+    """把已处理的 inbox 文件移到 sent/failed 目录（同一挂载点下原子替换）。"""
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dest / Path(src).name)
+
+
+def _inbox_files(inbox_dir, limit):
+    """列出待发文本：按文件名排序，跳过隐藏文件与临时文件。"""
+    inbox = Path(inbox_dir)
+    if not inbox.is_dir():
+        raise PushError(f"inbox 目录不存在: {inbox}")
+    try:
+        entries = list(inbox.iterdir())
+    except OSError as exc:
+        raise PushError(f"读取 inbox 目录失败: {inbox}: {exc}")
+    files = sorted(
+        path for path in entries
+        if path.is_file() and path.suffix == ".txt" and not path.name.startswith(".")
+    )
+    if limit and limit > 0:
+        files = files[:limit]
+    return files
+
+
+def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_DIR,
+                sent_dir=DEFAULT_SENT_DIR, failed_dir=DEFAULT_FAILED_DIR,
+                limit=DEFAULT_DRAIN_LIMIT, interval=DEFAULT_DRAIN_INTERVAL,
+                timeout=DEFAULT_TIMEOUT, dry_run=False, group_label="openid"):
+    """扫描 inbox 逐条发送：成功移 sent，业务错误移 failed，网络错误留在 inbox 下轮重试。"""
+    if limit < 0:
+        raise PushError("limit 不能为负数")
+    if interval < 0:
+        raise PushError("interval 不能为负数")
+    files = _inbox_files(inbox_dir, limit)
+    stats = {"total": len(files), "sent": 0, "failed": 0, "deferred": 0}
+    if not files:
+        return stats
+
+    if dry_run:
+        for path in files:
+            content = Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+            preview = build_send_preview(group_openid, content)
+            preview["file"] = path.name
+            print(json.dumps(preview, ensure_ascii=False, indent=2))
+        return stats
+
+    token, _expires_in = fetch_access_token(app_id, client_secret, timeout=timeout)
+    for index, path in enumerate(files):
+        try:
+            content = path.read_text(encoding="utf-8").rstrip("\r\n")
+        except OSError as exc:
+            stats["failed"] += 1
+            print(f"error file={path.name}: 读取消息文件失败: {exc}（保留在 inbox）", file=sys.stderr)
+            continue
+
+        if not content.strip():
+            stats["failed"] += 1
+            print(f"error file={path.name}: 消息内容为空", file=sys.stderr)
+            try:
+                _move_file(path, failed_dir)
+            except OSError as exc:
+                print(f"error file={path.name}: 移入 failed 失败: {exc}", file=sys.stderr)
+            continue
+
+        try:
+            result = _send_group_payload(token, group_openid, content, timeout=timeout)
+        except PushError as exc:
+            if exc.retryable:
+                stats["deferred"] += 1
+                print(f"error file={path.name}: {exc}（保留在 inbox，下一轮重试）", file=sys.stderr)
+            else:
+                stats["failed"] += 1
+                print(f"error file={path.name}: {exc}", file=sys.stderr)
+                try:
+                    _move_file(path, failed_dir)
+                except OSError as move_exc:
+                    print(f"error file={path.name}: 移入 failed 失败: {move_exc}", file=sys.stderr)
+            continue
+
+        try:
+            _move_file(path, sent_dir)
+        except OSError as exc:
+            # 已发出但归档失败：文件仍在 inbox，下一轮可能重复发送，必须让人看见
+            stats["failed"] += 1
+            print(f"error file={path.name}: 已发送但移入 sent 失败，下一轮可能重复发送: {exc}",
+                  file=sys.stderr)
+            continue
+
+        stats["sent"] += 1
+        print(f"ok group={group_label} file={path.name} "
+              f"id={result.get('id')} timestamp={result.get('timestamp')}")
+        if index < len(files) - 1 and interval > 0:
+            time.sleep(interval)
+    return stats
 
 
 def build_crontab(jobs_path, config_path, *, python=sys.executable,
@@ -233,23 +340,54 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
         if len(fields) != 5 or not all(_CRON_FIELD_RE.match(field) for field in fields):
             raise PushError(f"jobs[{index}] ({name}) 的 cron 必须是 5 段: {cron!r}")
         group = job.get("group")
-        message_file = job.get("messageFile")
-        if not group or not message_file:
-            raise PushError(f"jobs[{index}] ({name}) 缺少 group 或 messageFile")
+        if not group:
+            raise PushError(f"jobs[{index}] ({name}) 缺少 group")
+        job_type = str(job.get("type") or "message").strip().lower()
 
-        message_path = Path(str(message_file))
-        if not message_path.is_absolute():
-            message_path = base / message_path
-        message_path = message_path.resolve()
+        if job_type == "message":
+            message_file = job.get("messageFile")
+            if not message_file:
+                raise PushError(f"jobs[{index}] ({name}) 缺少 messageFile")
 
-        command = (
-            f"cd {shlex.quote(str(workdir))} && "
-            f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} send "
-            f"--config {shlex.quote(config_text)} "
-            f"--group {shlex.quote(str(group))} "
-            f"--text-file {shlex.quote(str(message_path))} "
-            f">> /proc/1/fd/1 2>&1"
-        )
+            message_path = Path(str(message_file))
+            if not message_path.is_absolute():
+                message_path = base / message_path
+            message_path = message_path.resolve()
+
+            command = (
+                f"cd {shlex.quote(str(workdir))} && "
+                f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} send "
+                f"--config {shlex.quote(config_text)} "
+                f"--group {shlex.quote(str(group))} "
+                f"--text-file {shlex.quote(str(message_path))} "
+                f">> /proc/1/fd/1 2>&1"
+            )
+        elif job_type == "inbox":
+            inbox = str(job.get("inbox") or DEFAULT_INBOX_DIR)
+            sent = str(job.get("sent") or DEFAULT_SENT_DIR)
+            failed = str(job.get("failed") or DEFAULT_FAILED_DIR)
+            try:
+                limit = int(job.get("limit", DEFAULT_DRAIN_LIMIT))
+                interval = float(job.get("interval", DEFAULT_DRAIN_INTERVAL))
+            except (TypeError, ValueError) as exc:
+                raise PushError(f"jobs[{index}] ({name}) 的 limit/interval 必须是数字")
+            if limit < 0 or interval < 0:
+                raise PushError(f"jobs[{index}] ({name}) 的 limit/interval 不能为负")
+
+            command = (
+                f"cd {shlex.quote(str(workdir))} && "
+                f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} drain "
+                f"--config {shlex.quote(config_text)} "
+                f"--group {shlex.quote(str(group))} "
+                f"--inbox {shlex.quote(inbox)} "
+                f"--sent {shlex.quote(sent)} "
+                f"--failed {shlex.quote(failed)} "
+                f"--limit {limit} "
+                f"--interval {interval:g} "
+                f">> /proc/1/fd/1 2>&1"
+            )
+        else:
+            raise PushError(f"jobs[{index}] ({name}) 的 type 未知: {job_type}")
         lines.append(f"{cron} {command}")
     return "\n".join(lines) + "\n"
 
@@ -271,6 +409,20 @@ def build_parser():
     cron_parser = sub.add_parser("crontab", help="从 jobs.json 生成 crontab 行")
     cron_parser.add_argument("--jobs", required=True, help="jobs.json 路径")
     cron_parser.add_argument("--config", default=DEFAULT_CONFIG, help="cron 任务使用的配置文件路径")
+
+    drain_parser = sub.add_parser("drain", help="扫描 inbox 目录，逐条发送并归档")
+    drain_parser.add_argument("--config", default=None, help="配置文件路径")
+    drain_parser.add_argument("--group", default=None, help="配置中的群名称")
+    drain_parser.add_argument("--group-openid", dest="group_openid", default=None, help="群 openid")
+    drain_parser.add_argument("--inbox", default=DEFAULT_INBOX_DIR, help="待发消息目录")
+    drain_parser.add_argument("--sent", default=DEFAULT_SENT_DIR, help="发送成功归档目录")
+    drain_parser.add_argument("--failed", default=DEFAULT_FAILED_DIR, help="发送失败归档目录")
+    drain_parser.add_argument("--limit", type=int, default=DEFAULT_DRAIN_LIMIT,
+                              help="单次最多发送条数（0=不限）")
+    drain_parser.add_argument("--interval", type=float, default=DEFAULT_DRAIN_INTERVAL,
+                              help="两条消息之间的间隔秒数")
+    drain_parser.add_argument("--dry-run", action="store_true", help="只打印请求结构，不联网")
+    drain_parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="请求超时秒数")
 
     return parser
 
@@ -315,6 +467,30 @@ def cmd_crontab(args):
     return 0
 
 
+def cmd_drain(args):
+    config = load_config(resolve_config_path(args.config))
+    group_openid = resolve_group(config, args.group, args.group_openid)
+    stats = drain_inbox(
+        config.get("appId"),
+        config.get("clientSecret"),
+        group_openid,
+        inbox_dir=args.inbox,
+        sent_dir=args.sent,
+        failed_dir=args.failed,
+        limit=args.limit,
+        interval=args.interval,
+        timeout=args.timeout,
+        dry_run=args.dry_run,
+        group_label=args.group if args.group else "openid",
+    )
+    if stats["total"] == 0:
+        print("drain: inbox 为空")
+        return 0
+    print(f"drain: 共 {stats['total']} 条，已发 {stats['sent']}，"
+          f"失败 {stats['failed']}，待重试 {stats['deferred']}")
+    return 1 if (stats["failed"] or stats["deferred"]) else 0
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -323,6 +499,8 @@ def main(argv=None):
             return cmd_send(args)
         if args.command == "crontab":
             return cmd_crontab(args)
+        if args.command == "drain":
+            return cmd_drain(args)
         parser.error("未知子命令")
     except PushError as exc:
         print(f"error: {exc}", file=sys.stderr)

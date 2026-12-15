@@ -1,0 +1,373 @@
+# 使用手册
+
+> README 只留最短上手路径。这里是完整用法：前置条件、部署、配置项、jobs.json、inbox 约定、
+> CLI 参数、升级与回滚、错误码、安全约定。贡献与提交流程见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
+
+**目录**：[前置条件](#前置条件) · [部署](#部署) · [配置](#配置) · [任务](#任务) ·
+[inbox 约定](#inbox-约定) · [手动调用与 CLI](#手动调用与-cli) · [使用发布镜像](#使用发布镜像) ·
+[升级与回滚](#升级与回滚) · [输出与退出码](#输出与退出码) · [常见错误码](#常见错误码) ·
+[安全约定](#安全约定) · [参考](#参考)
+
+## 前置条件
+
+1. 机器人已加入目标群。
+2. **群主**已在群设置里开启「机器人主动在群聊内发言」。
+3. 目标群的 `group_openid`：每个机器人各不相同，无法用 `AppID` / `AppSecret` 反查，也没有群列表接口；
+   可由维护者提供，或从现有 OpenClaw 配置 / 日志或群事件里取得（本工具不抓取）。
+4. `AppID` / `AppSecret`（QQ 机器人开放平台）。
+5. 机器人状态正常，未被封禁或禁言；内容遵守平台运营规范。
+
+平台频控（以官方当前文档为准）：Bot 维度已认证 `60/qpm`、未认证 `30/qpm`；单群 `20/qpm`、每群每日
+`1000` 条。本工具不做对话、不接 AI、不做常驻轮询，只按 cron 主动发纯文本消息。
+
+## 部署
+
+容器内固定读取 `/data`（配置、任务、消息）和 `/notify`（MCTTK 共享的 inbox / sent / failed 挂载）。
+建议在项目目录旁准备：
+
+```text
+data/
+├── config.json          # 凭据 + 群映射（已被 .gitignore 忽略）
+├── jobs.json            # 定时任务
+└── messages/
+    └── morning.txt      # 消息文本
+```
+
+### Docker Compose（本地构建）
+
+```powershell
+mkdir data\messages -Force
+Copy-Item examples\config.example.json data\config.json
+Copy-Item examples\jobs.example.json data\jobs.json
+Copy-Item examples\messages\morning.txt data\messages\morning.txt
+```
+
+把 `data/config.json` 里的占位符替换为真实值（不要提交到 git）。
+
+`docker-compose.yml` 已把同机的 MCTTK 共享目录挂到容器内 `/notify`：
+
+```yaml
+volumes:
+  - ./data:/data
+  - ../MCTTK/output/notify:/notify
+```
+
+如果两个项目在 NAS 上的相对位置不同，按实际路径调整这一行。然后：
+
+```powershell
+docker compose up -d --build
+docker logs -f pushrelay
+```
+
+入口 `entrypoint.sh` 的行为：无参数时校验 `/data/config.json` 与 `/data/jobs.json`，用
+`pushrelay.py crontab` 生成 `/etc/crontabs/root`，然后 `exec crond -f -l 2`；带参数时直接执行子命令
+（便于 `docker compose run --rm pushrelay send ...` 这类手动调用）。
+
+### 不用 Compose
+
+```powershell
+docker build -t pushrelay:latest .
+docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "${PWD}/data:/data" -v "${PWD}/../MCTTK/output/notify:/notify" pushrelay:latest
+```
+
+### 配合 MCTTK 的共享目录
+
+MCTTK 的群通知功能（`notify.enabled`）在 B 站专栏审核通过后，把「标题 + 摘要 + 短链接」写入
+`output/notify/inbox/<stem>.txt`。pushrelay 把同一个 `output/notify` 挂到 `/notify`，并在 `jobs.json`
+里配置一条 `"type": "inbox"` 任务扫描 `/notify/inbox`：
+
+```json
+{
+  "jobs": [
+    {
+      "name": "news",
+      "cron": "*/2 * * * *",
+      "type": "inbox",
+      "group": "daily",
+      "inbox": "/notify/inbox",
+      "sent": "/notify/sent",
+      "failed": "/notify/failed",
+      "limit": 5,
+      "interval": 1
+    }
+  ]
+}
+```
+
+目标群、凭据、发送节奏都只在 pushrelay 侧配置；MCTTK 侧只需要知道共享目录。生产者约定见
+[inbox 约定](#inbox-约定)。MCTTK 的完整说明见其仓库 [jiubook/MCTTK](https://github.com/jiubook/MCTTK)。
+
+## 配置
+
+`config.json` 顶层字段：`appId`、`clientSecret`、`groups`（群名称 → `group_openid`）。
+
+```json
+{
+  "appId": "YOUR_APP_ID",
+  "clientSecret": "YOUR_APP_SECRET",
+  "groups": {
+    "daily": "YOUR_GROUP_OPENID"
+  }
+}
+```
+
+- 凭据也可用环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET` 覆盖配置文件中的值，环境变量优先。
+- 配置路径优先级（`resolve_config_path`）：显式 `--config` → 环境变量 `PUSHRELAY_CONFIG` →
+  `/data/config.json`（存在时）→ 当前目录 `config.json`。
+- 容器入口另外读取 `PUSHRELAY_CONFIG`（默认 `/data/config.json`）与 `PUSHRELAY_JOBS`
+  （默认 `/data/jobs.json`）。
+- 配置文件不存在时，只要环境变量同时提供 `AppID` 与 `AppSecret` 仍可运行（此时用
+  `--group-openid` 指定目标群；`groups` 为空）。
+- `config.json` 顶层或 `groups` 类型不对会直接报错，不会被当成空配置静默跳过。
+
+## 任务
+
+`jobs.json` 必须是非空的 `jobs` 数组；`cron` 为 5 段，按容器时区 `Asia/Shanghai` 触发；
+`messageFile` 相对 `jobs.json` 所在目录解析。
+
+```json
+{
+  "jobs": [
+    {
+      "name": "morning",
+      "cron": "0 8 * * *",
+      "group": "daily",
+      "messageFile": "messages/morning.txt"
+    },
+    {
+      "name": "news",
+      "cron": "*/2 * * * *",
+      "type": "inbox",
+      "group": "daily",
+      "inbox": "/notify/inbox",
+      "sent": "/notify/sent",
+      "failed": "/notify/failed",
+      "limit": 5,
+      "interval": 1
+    }
+  ]
+}
+```
+
+| 字段 | 适用任务 | 说明 |
+| --- | --- | --- |
+| `name` | 全部 | 可选；只用于报错时定位任务（缺省为 `job-<序号>`） |
+| `cron` | 全部 | 必填；5 段 cron，允许字符 `0-9 A-Z a-z * / , -` |
+| `group` | 全部 | 必填；`config.json` 中 `groups` 的键 |
+| `type` | 全部 | 可选；缺省或 `"message"` 是定时文本任务，`"inbox"` 是队列任务；其他值会被拒绝 |
+| `messageFile` | `message` | 必填；相对路径按 `jobs.json` 所在目录解析 |
+| `inbox` | `inbox` | 可选；默认 `/notify/inbox` |
+| `sent` | `inbox` | 可选；默认 `/notify/sent` |
+| `failed` | `inbox` | 可选；默认 `/notify/failed` |
+| `limit` | `inbox` | 可选；单次最多发送条数，非负整数，`0` = 不限；默认 `5` |
+| `interval` | `inbox` | 可选；相邻两条之间的等待秒数，非负有限数；默认 `1` |
+
+约定与校验：
+
+- 不写 `type`（或写 `"message"`）就是原来的定时文本任务。
+- `"type": "inbox"` 任务同时写 `messageFile` 会被拒绝（意图不明确）。
+- 同一个 inbox 只能绑定一个 `group`：不同群请使用各自独立的 `inbox` / `sent` / `failed` 目录。
+  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务（相对路径按命令的 `workdir` 解析并解析符号链接
+  后比较；同一 group 的多个任务共用 inbox 是允许的）。
+- 多个队列也不要共用 `sent` / `failed` 目录，避免并发归档同名文件时互相覆盖（这条不做强制校验）。
+- 修改 `config.json` 中群名称对应的 QQ 群会影响同一 inbox 的全部文件（包括待重试文件）以及仍持有
+  旧映射的 `drain` 进程。变更前先停止定时任务并确认所有 `drain` 进程已退出（例如
+  `docker compose stop pushrelay`，再确认没有手动 `docker compose run`），然后修改映射并启动；
+  不要只以 inbox 为空作为安全依据。
+- `limit: 0` 会一次发完所有积压；`limit` 较大或 `interval` 较长时，单批耗时也可能超过 access_token
+  有效期（约 2 小时），导致后续消息因 token 过期进入 `failed/`。建议保持较小的 `limit` 与 `interval`
+  （如默认 `5` / `1` 秒）分批发送。
+- 生成 crontab 时会把每个任务展开成 `cd /app && python /app/pushrelay.py <send|drain> ... >> /proc/1/fd/1 2>&1`，
+  cron 输出直接进容器 stdout（`docker logs`）。
+
+改完 `jobs.json` 先用生成命令校验（不联网、不发消息）：
+
+```powershell
+python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
+```
+
+## inbox 约定
+
+生产者约定：
+
+- 写入方先把内容写到以 `.` 开头的临时文件，写完后原子重命名为唯一的 `.txt` 文件名，避免 `drain`
+  读到半写文件。
+- 不得覆盖已存在的同名 inbox 文件——`drain` 读取后按原路径归档，同名覆盖会把未发送的新内容一并归档。
+- 消息文件必须是 UTF-8 纯文本；`drain` 会去掉结尾的 `\r\n` 后原样发送其余内容。
+
+`drain` 的行为：
+
+- 只处理 inbox 目录下非隐藏的普通 `.txt` 文件，按文件名排序；跳过 `.` 开头的文件、非 `.txt` 与符号链接
+  （符号链接会输出 warn 到 stderr）。
+- 成功发送移入 `sent/`；平台业务 `err_code` 或内容问题（空文件、非法 UTF-8）移入 `failed/`；
+  网络错误 / HTTP 429 / 5xx 留在 `inbox/` 等下一轮重试。
+- 读取失败（权限不足、不是普通文件等）会报错并把文件留在 inbox；归档失败同样报错并留在 inbox。
+  特别是「已发送但移入 `sent/` 失败」会输出 stderr 且以非 0 退出，下一轮可能重复发送，需要人工核对。
+- 归档重名时加时间戳后缀（必要时追加 `-1`、`-2`……），不覆盖已有 `sent/` / `failed/` 文件。
+- `inbox` 与 `sent` / `failed` 不能是同一目录（按解析后的路径比较）；inbox 目录不存在会直接报错。
+- 同一 inbox 的 `drain` 用排他文件锁互斥：锁文件是 inbox 同级目录的
+  `.<inbox 目录名>.pushrelay-drain.lock`（每个 inbox 独立），重叠的定时 / 手动调用会输出
+  `drain: 已有另一个 drain 在运行，跳过本轮` 并以 0 退出。文件锁依赖 POSIX `fcntl`，容器（Linux）内生效。
+- `--dry-run` 不取文件锁、不取 token、不移动文件，只逐个打印请求预览；读取失败或空文件仍会报错到 stderr。
+
+## 手动调用与 CLI
+
+容器内（有对外副作用的命令先确认）：
+
+```powershell
+# 只打印请求结构，不联网（可在 NAS 上先验证配置）
+docker compose run --rm pushrelay send --dry-run --group daily --text "hello"
+
+# 真实发送（有对外副作用，先确认）
+docker compose run --rm pushrelay send --group daily --text "hello"
+
+# 只预览 inbox：不联网、不移动文件
+docker compose run --rm pushrelay drain --dry-run --group daily
+
+# 手动消费一次 inbox（真实发送，有对外副作用）
+docker compose run --rm pushrelay drain --group daily --limit 5 --interval 1
+```
+
+本地直接运行：
+
+```powershell
+python pushrelay.py send --dry-run --config examples\config.example.json --group daily --text "hello"
+python pushrelay.py drain --dry-run --config examples\config.example.json --group daily --inbox examples\messages
+python pushrelay.py crontab --jobs examples\jobs.example.json --config data\config.json
+```
+
+### pushrelay send
+
+发送一条群消息。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--config PATH` | 配置文件路径；缺省按[配置](#配置)的优先级解析 |
+| `--group NAME` | 配置中的群名称 |
+| `--group-openid OPENID` | 直接指定群 openid（优先于 `--group`；必须提供其一） |
+| `--text TEXT` | 消息文本（与 `--text-file` 二选一，必填） |
+| `--text-file PATH` | 从 UTF-8 文件读取消息文本（与 `--text` 二选一，必填） |
+| `--dry-run` | 只打印请求结构，不联网、不打印真实 token |
+| `--timeout SECONDS` | 请求超时秒数，默认 `15.0` |
+
+### pushrelay drain
+
+扫描 inbox 逐条发送并归档。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--config PATH` | 配置文件路径；缺省按[配置](#配置)的优先级解析 |
+| `--group NAME` | 配置中的群名称 |
+| `--group-openid OPENID` | 直接指定群 openid（优先于 `--group`；必须提供其一） |
+| `--inbox DIR` | 待发消息目录，默认 `/notify/inbox` |
+| `--sent DIR` | 发送成功归档目录，默认 `/notify/sent` |
+| `--failed DIR` | 发送失败归档目录，默认 `/notify/failed` |
+| `--limit N` | 单次最多发送条数，默认 `5`（`0` = 不限） |
+| `--interval SECONDS` | 两条消息之间的间隔秒数，默认 `1.0` |
+| `--dry-run` | 只打印请求结构，不联网、不移动文件 |
+| `--timeout SECONDS` | 单个请求超时秒数，默认 `15.0` |
+
+### pushrelay crontab
+
+读取 `jobs.json`，输出 busybox `crond` 可用的 crontab 行（用于校验与调试；容器入口会自动生成）。
+
+| 参数 | 说明 |
+| --- | --- |
+| `--jobs PATH` | `jobs.json` 路径（必填） |
+| `--config PATH` | cron 任务使用的配置文件路径，默认 `/data/config.json` |
+
+## 使用发布镜像
+
+使用 GitHub Release 或 GHCR 上由发布流水线构建的镜像，不在本地构建代码：
+
+```bash
+# 直接拉取 GHCR 镜像
+docker pull ghcr.io/jiubook/pushrelay:0.1.0
+
+# 或在 NAS 上用 release compose（不在本地构建）
+PUSHRELAY_VERSION=0.1.0 docker compose -f docker-compose.release.yml up -d
+
+# 离线包（未压缩 tar）
+docker load -i pushrelay-v0.1.0.tar
+```
+
+- 正式版镜像标签：`0.1.0`、`0.1`、`latest`；预发布（如 `v0.1.0-rc1`）只推 `0.1.0-rc1`，
+  不覆盖 `0.1` 与 `latest`。
+- 镜像目前只出 `linux/amd64`。
+- 离线包名为 `pushrelay-v<tag>.tar`，由发布流水线在 GitHub Release 上自动挂出。
+- `docker-compose.release.yml` 同样把 `../MCTTK/output/notify` 挂到容器 `/notify`；路径不同就改那一行。
+- 不指定 `PUSHRELAY_VERSION` 时用 `latest`。
+
+发版流程（维护者）见 [CONTRIBUTING.md](../CONTRIBUTING.md#持续集成与发版)。
+
+## 升级与回滚
+
+升级前先用新版校验现有 `data/jobs.json`：
+
+```powershell
+python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
+```
+
+旧任务若带有未知的 `type` 取值，或同时带 `"type": "inbox"` 与 `messageFile`，会被拒绝生成 crontab；
+升级前用上面的命令校验，并逐条核对生成的任务命令，确认原有文本任务仍生成 `send`、新队列任务生成 `drain`。
+
+旧版本不识别 `"type": "inbox"` 任务；若 `data/jobs.json` 仍保留 inbox 任务就直接切回旧镜像，
+旧版 `crontab` 生成会失败，`entrypoint.sh` 直接退出，连原有 `message` 任务也不会执行。
+
+回滚顺序：
+
+1. 暂停定时与手动 `drain`，确认没有正在进行的消费；
+2. 从 `data/jobs.json` 删除 `"type": "inbox"` 任务（或换回只含 `message` 任务的旧配置）；
+3. 确认至少保留一条有效的 `message` 任务——旧版拒绝空 `jobs` 数组；若部署仅配置 inbox 任务，
+   应停止该服务，直到配置了需要恢复的消息任务，不要添加占位推送任务绕过校验；
+4. 切回旧镜像，确认容器启动且 crontab 已重新安装、原有任务恢复；
+5. `inbox/` 中尚未发送的文件不会自动迁移，按需人工核对或移回。
+
+锁文件本身可能留在共享目录（进程退出后锁已释放，不影响下一轮）；如果之前只跑过 `drain --dry-run`，
+它不会移动任何文件。
+
+## 输出与退出码
+
+- 成功发送：`ok group=<群名或 openid> id=<消息ID> timestamp=<时间戳>`。
+- `drain` 结束：`drain: 共 N 条，已发 X，失败 Y，待重试 Z`；有失败或待重试时退出码为 `1`，否则为 `0`。
+- inbox 为空输出 `drain: inbox 为空` 并返回 `0`；锁被占用输出跳过提示并返回 `0`。
+- 预期失败统一向 stderr 输出 `error: ...`（或 `error file=<文件名>: ...`）；真实调用出现失败或待重试时返回非 0。
+- 容器内 cron 任务的输出重定向到 `/proc/1/fd/1`，用 `docker logs -f pushrelay` 查看。
+- 输出只包含群名、消息 ID、时间戳、inbox 文件名、平台 `err_code` / `message` / `trace_id`；
+  绝不打印 `AppSecret`、`access_token` 或完整请求头。
+
+## 常见错误码
+
+| `err_code` | 含义 | 处理 |
+| --- | --- | --- |
+| `40034105` | 主动消息发送失败、无权限 | 检查群主是否开启「机器人主动在群聊内发言」 |
+| `40034101` | 机器人非群成员 | 先把机器人拉进群 |
+| `40034100` | 主动消息超过频控 | 降低频率（单群 20/qpm、1000/天） |
+| `40054002` | 机器人被禁言 | 等待解禁 |
+| `40054010` | 不允许发送 URL | 去掉 `http://` / `https://` 协议头；实测不带协议头的 `bilibili.com/...` 可以发送 |
+
+## 安全约定
+
+- `AppID` / `AppSecret` / `access_token` **不得**出现在代码、注释、commit message、git 历史、日志、
+  截图、issue 或任何对话中。
+- 只放在本地未跟踪的 `data/config.json` 或环境变量 `PUSHRELAY_APP_ID` / `PUSHRELAY_APP_SECRET`；
+  `config.json` 与 `data/` 已加入 `.gitignore`、`.dockerignore`。
+- 怀疑泄露时，立即在开放平台重置 `AppSecret`，并检查历史提交与日志。
+- 真实发送与真实 `drain` 有对外副作用且可能触发频控；没有明确授权时只用 `--dry-run`、单元测试或 mock 验证。
+- 项目名、镜像名、容器名等使用中性的 `pushrelay`，不得暗示与平台官方或腾讯存在合作、授权关系。
+
+## 参考
+
+平台接口与频控可能变化，以官方当前文档为准：
+
+- 规则《安全使用须知》：https://rule.tencent.com/rule/202603270003
+- Agent 接入（含 OpenClaw 接入、群主动消息权限）：https://bot.q.qq.com/wiki/agent-qqbot/
+- 获取访问凭证：https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html
+- API 调用指南：https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html
+- 发送群聊消息：https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html
+- 消息收发概述（主动消息与频控）：https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html
+- 运营规范：https://bot.q.qq.com/wiki/business/
+
+## 许可证
+
+[AGPL-3.0](../LICENSE)。通过网络提供服务时，请遵守 AGPL-3.0 的源码提供义务。

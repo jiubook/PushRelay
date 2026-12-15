@@ -11,7 +11,7 @@
 - 主动发送纯文本群消息（`msg_type=0`）
 - 扫描共享目录 inbox 逐条发送并归档（`drain` 子命令）：发送成功移入 `sent/`，业务错误移入 `failed/`，
   网络错误留在 `inbox/` 等下一轮重试；单次条数与间隔可配置
-- `drain` 用文件锁互斥（锁文件为 inbox 同级目录的 `.pushrelay-drain.lock`），重叠的定时/手动调用会跳过；
+- `drain` 用文件锁互斥（锁文件为 inbox 同级目录的 `.<inbox 目录名>.pushrelay-drain.lock`，每个 inbox 独立），重叠的定时/手动调用会跳过；
   跳过符号链接，非 UTF-8 或空文件移入 `failed/`，归档重名时加时间戳后缀不覆盖历史文件
 - 容器内 busybox `crond` 定时（`TZ=Asia/Shanghai`）
 - `--dry-run` 只打印请求结构、不联网、不打印凭据
@@ -80,8 +80,10 @@ data/
   都可省略，省略时用默认值（`/notify/inbox`、`/notify/sent`、`/notify/failed`、`5`、`1`）。
 - `limit`: 单次最多发送条数（`0` = 不限）；`interval`: 相邻两条之间的等待秒数。
 - 同一个 inbox 只能绑定一个 `group`：不同群请使用各自独立的 `inbox` / `sent` / `failed` 目录。
-  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务；多个队列也不要共用 `sent` / `failed` 目录，
-  避免并发归档同名文件时互相覆盖。
+  `crontab` 生成时会拒绝把同一 inbox 配给不同群的任务（相对路径按命令的 `workdir` 解析后比较）；
+  多个队列也不要共用 `sent` / `failed` 目录，避免并发归档同名文件时互相覆盖。
+- 修改 `config.json` 中群名称对应的 QQ 群会影响 inbox 中所有待发/待重试文件；变更前请先确认 inbox 为空，
+  或在维护窗口操作。
 - `limit: 0` 会一次发完所有积压，批次耗时可能超过 access_token 有效期（约 2 小时），
   导致后续消息因 token 过期进入 `failed/`；建议保持有限的 `limit` 分批发送。
 
@@ -124,7 +126,15 @@ docker build -t pushrelay:latest .
 docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "${PWD}/data:/data" -v "${PWD}/../MCTTK/output/notify:/notify" pushrelay:latest
 ```
 
-### 回滚注意
+### 升级与回滚注意
+
+升级前先用新版校验现有 `data/jobs.json`：
+
+```powershell
+python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
+```
+
+旧任务若带有未知的 `type` 取值，需先清理或显式改为 `"message"`，否则整份 crontab 生成失败、容器不会启动。
 
 旧版本不识别 `"type": "inbox"` 任务；若 `data/jobs.json` 仍保留 inbox 任务就直接切回旧镜像，
 旧版 `crontab` 生成会失败，`entrypoint.sh` 直接退出，连原有 `message` 任务也不会执行。
@@ -133,8 +143,10 @@ docker run -d --name pushrelay --restart unless-stopped -e TZ=Asia/Shanghai -v "
 
 1. 暂停定时与手动 `drain`，确认没有正在进行的消费；
 2. 从 `data/jobs.json` 删除 `"type": "inbox"` 任务（或换回只含 `message` 任务的旧配置）；
-3. 切回旧镜像，确认容器启动且 crontab 已重新安装、原有任务恢复；
-4. `inbox/` 中尚未发送的文件不会自动迁移，按需人工核对或移回。
+3. 确认至少保留一条有效的 `message` 任务——旧版拒绝空 `jobs` 数组；若部署仅配置 inbox 任务，
+   应停止该服务，直到配置了需要恢复的消息任务，不要添加占位推送任务绕过校验；
+4. 切回旧镜像，确认容器启动且 crontab 已重新安装、原有任务恢复；
+5. `inbox/` 中尚未发送的文件不会自动迁移，按需人工核对或移回。
 
 ## 手动调用
 

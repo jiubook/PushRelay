@@ -1,0 +1,10 @@
+{
+  "jobs": [
+    {
+      "name": "morning",
+      "cron": "0 8 * * *",
+      "group": "daily",
+      "messageFile": "messages/morning.txt"
+    }
+  ]
+}

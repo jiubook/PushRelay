@@ -1,0 +1,10 @@
+services:
+  pushrelay:
+    build: .
+    image: pushrelay:latest
+    container_name: pushrelay
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data

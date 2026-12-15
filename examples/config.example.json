@@ -1,0 +1,7 @@
+{
+  "appId": "YOUR_APP_ID",
+  "clientSecret": "YOUR_APP_SECRET",
+  "groups": {
+    "daily": "YOUR_GROUP_OPENID"
+  }
+}

@@ -1,0 +1,20 @@
+# 直接用 GitHub Release / GHCR 发布的官方镜像，不在本地构建代码。
+#
+# 用法：
+#   PUSHRELAY_VERSION=1.0.0 docker compose -f docker-compose.release.yml up -d
+#   不指定 PUSHRELAY_VERSION 时用 latest
+#
+# 与 docker-compose.yml 的区别：这里不再 build 本地代码，代码来自镜像本身，
+# 升级只要改 PUSHRELAY_VERSION 后 up -d 即可。
+
+services:
+  pushrelay:
+    image: ghcr.io/jiubook/pushrelay:${PUSHRELAY_VERSION:-latest}
+    container_name: pushrelay
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      # MCTTK 写入的群推送文本（同机部署；路径按两个项目的相对位置调整）
+      - ../MCTTK/output/notify:/notify

@@ -174,6 +174,40 @@ python pushrelay.py send --dry-run --config examples\config.example.json --group
 python pushrelay.py crontab --jobs examples\jobs.example.json --config data\config.json
 ```
 
+## 发布（tag 自动出镜像与 Release）
+
+推送一个 `v主.次.修订` 形式的 tag，`.github/workflows/release.yml` 会自动完成：
+
+1. 复用 `ci.yml` 跑编译检查、unittest 与 `entrypoint.sh` 语法检查
+2. 构建镜像并推送到 `ghcr.io/jiubook/pushrelay`，标签为 `1.0.0`、`1.0`、`latest`
+3. 生成未压缩离线镜像包 `pushrelay-v1.0.0.tar`
+4. 创建 GitHub Release，自动生成变更说明并挂上离线包
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+- 预发布用 `v1.0.0-rc1` 这类后缀，只推 `1.0.0-rc1`，不覆盖 `1.0` 和 `latest`
+- 镜像目前只出 `linux/amd64`
+- 发布失败优先在 Actions 页面点 "Re-run all jobs"；要换 tag 内容就删掉远端 tag 后重新打
+- tag 建议从 `main` 打，且 `main` 上 CI 为绿
+
+使用官方镜像或 Release 离线包：
+
+```bash
+# 直接拉取 GHCR 镜像
+docker pull ghcr.io/jiubook/pushrelay:1.0.0
+
+# 或在 NAS 上用 release compose（不在本地构建）
+PUSHRELAY_VERSION=1.0.0 docker compose -f docker-compose.release.yml up -d
+
+# 离线包（未压缩 tar）
+docker load -i pushrelay-v1.0.0.tar
+```
+
+`docker-compose.release.yml` 同样把 `../MCTTK/output/notify` 挂到容器 `/notify`；路径不同就改那一行。
+
 ## 常见错误码
 
 | `err_code` | 含义 | 处理 |

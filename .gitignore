@@ -1,6 +1,7 @@
 # 凭据与本地运行数据（绝不可提交）
 config.json
 data/
+output/
 *.secret
 .env
 

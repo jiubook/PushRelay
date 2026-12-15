@@ -4,12 +4,12 @@ name: Release
 #   测试门禁 → 构建镜像并推送 GHCR → docker save 出离线包 → 建 GitHub Release 挂附件
 #
 # 用法（维护者）：
-#   git tag v1.0.0
-#   git push origin v1.0.0
+#   git tag v0.1.0
+#   git push origin v0.1.0
 #
 # 只认 v<主>.<次>.<修订> 形式的 tag，可带 -rc1 之类的预发布后缀。
 # 发布失败要重来：在 Actions 页面点 "Re-run all jobs"（保持同一个 tag 最省事），
-# 或者删掉 tag 重新推：git push --delete origin v1.0.0 之后再 tag / push。
+# 或者删掉 tag 重新推：git push --delete origin v0.1.0 之后再 tag / push。
 
 on:
   push:
@@ -70,8 +70,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # 由 tag 自动推导镜像标签：
-      #   v1.0.0      → 1.0.0 / 1.0 / latest
-      #   v1.0.0-rc1  → 只有 1.0.0-rc1（不覆盖 1.0 和 latest）
+      #   v0.1.0      → 0.1.0 / 0.1 / latest
+      #   v0.1.0-rc1  → 只有 0.1.0-rc1（不覆盖 0.1 和 latest）
       - name: 生成镜像标签与元数据
         id: meta
         uses: docker/metadata-action@v5

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">PushRelay PR Logo</title>
+  <desc id="desc">Blue-purple gradient app icon with stylized PR lettering, a paper plane, a clock and a sweeping relay trail.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#08BDF4"/>
+      <stop offset=".48" stop-color="#285BEA"/>
+      <stop offset="1" stop-color="#7138E8"/>
+    </linearGradient>
+    <linearGradient id="swoosh" x1=".1" y1="0" x2=".9" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".86"/>
+      <stop offset="1" stop-color="#C8D7FF" stop-opacity=".5"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="12"/>
+      <feOffset dy="10"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".18"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="205" fill="url(#bg)"/>
+  <g filter="url(#shadow)">
+    <!-- stylized P -->
+    <path transform="translate(16.87 111.8) scale(0.7)" fill="#FFF" d="M190 356 Q194 326 226 326 H411 Q526 326 526 439 Q526 550 408 550 H314 L278 700 Q273 722 250 728 L177 746 Q151 753 157 725 L220 393 Q225 356 190 356 Z
+      M302 433 L282 475 H405 Q443 475 443 439 Q443 403 405 403 H308 Z"/>
+    <!-- stylized R -->
+    <path transform="translate(103.35 111.8) scale(0.7)" fill="#FFF" fill-rule="evenodd" d="M493 356 Q499 326 531 326 H697 Q812 326 812 438 Q812 528 733 553 Q774 582 805 649 L835 715 Q847 741 817 748 L751 764 Q726 770 713 744 L661 641 Q641 602 603 602 H584 L560 710 Q555 733 532 739 L462 756 Q434 763 441 733 L493 356 Z
+      M594 403 L579 478 H691 Q729 478 729 441 Q729 403 691 403 H594 Z"/>
+    <!-- sweeping relay trail -->
+    <path transform="translate(38.16 162.6) scale(0.8)" d="M180 678 C112 778 174 846 315 842 C432 838 532 799 632 748" fill="none" stroke="url(#swoosh)" stroke-width="25" stroke-linecap="round"/>
+    <!-- paper plane -->
+    <g transform="translate(63.05 -40.25) scale(0.95)">
+      <path d="M650 230 L865 176 Q884 171 877 192 L807 354 Q800 371 785 359 L730 315 L688 347 Q676 356 677 338 L683 282 L650 249 Q636 236 650 230 Z" fill="#FFF"/>
+      <path d="M683 282 L854 195 L730 315" fill="#DCE7FF"/>
+      <path d="M683 282 L730 315 L688 347" fill="#B9CCFF"/>
+    </g>
+    <!-- clock badge -->
+    <g transform="translate(65.8 82.25) scale(0.95)">
+      <circle cx="753" cy="742" r="113" fill="#3D43D9" stroke="#FFF" stroke-width="20"/>
+      <path d="M753 681 V746 L801 778" fill="none" stroke="#FFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

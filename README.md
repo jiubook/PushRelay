@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="logo.svg" alt="PushRelay logo" width="160" />
+
 # pushrelay
 
 **轻量、纯推送的群消息定时工具**

@@ -2,6 +2,7 @@
   "appId": "YOUR_APP_ID",
   "clientSecret": "YOUR_APP_SECRET",
   "groups": {
-    "daily": "YOUR_GROUP_OPENID"
+    "daily": "YOUR_GROUP_OPENID",
+    "news": "YOUR_OTHER_GROUP_OPENID"
   }
 }

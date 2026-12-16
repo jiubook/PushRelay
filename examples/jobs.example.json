@@ -10,7 +10,7 @@
       "name": "news",
       "cron": "*/2 * * * *",
       "type": "inbox",
-      "group": "daily",
+      "groups": ["daily", "news"],
       "inbox": "/notify/inbox",
       "sent": "/notify/sent",
       "failed": "/notify/failed",

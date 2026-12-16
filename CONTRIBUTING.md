@@ -184,12 +184,19 @@ pushrelay/
   `appId` / `clientSecret`。
 - `config.json` 顶层字段：`appId`、`clientSecret`、`groups`（群名称 → `group_openid`）；
   顶层与 `groups` 类型不对要抛 `PushError`，不要静默当成空配置。
-- `jobs.json` 必须是非空 `jobs` 数组；每项需要合法的 5 段 `cron` 与 `group`。
-  - 不写 `type` 或写 `message` 是定时文本任务，必须有 `messageFile`（相对路径按 `jobs.json` 所在目录解析）。
+- `jobs.json` 必须是非空 `jobs` 数组；每项需要合法的 5 段 `cron`，并用 `group`（单个群名称）或
+  `groups`（非空、无重复的群名称数组）指定目标群，二者不能同时指定。
+  - 不写 `type` 或写 `message` 是定时文本任务，必须有 `messageFile`（相对路径按 `jobs.json` 所在目录解析）；
+    多群任务为每个群各生成一条 `send`。
   - `"type": "inbox"` 是队列任务，`inbox` / `sent` / `failed` / `limit` / `interval` 可省略并使用默认值；
-    同时写 `messageFile` 要拒绝，意图不明。
-  - `limit` 必须是非负整数，`interval` 必须是非负有限数；非法值在生成 crontab 时拒绝，不要留给运行期才炸。
-  - 同一 inbox（相对路径按命令的 `workdir` 解析并解析符号链接后比较）不能配给不同群；不同群请用独立目录。
+    同时写 `messageFile` 要拒绝，意图不明。多群任务生成一条 `drain`（`--group` 可重复），
+    每条消息依次发给所有目标群，全部成功才归档到 `sent/`；出现不可重试业务错误则整条归档到 `failed/`；
+    仅可重试错误时留在 inbox，已成功的群写状态文件（inbox 同级 `.<inbox 名>.pushrelay-state/`），
+    下一轮只补发剩余群。
+  - `limit` 必须是非负整数，`interval` 必须是非负有限数（按每次发送请求节流）；非法值在生成 crontab 时拒绝，
+    不要留给运行期才炸。
+  - 同一 inbox（相对路径按命令的 `workdir` 解析并解析符号链接后比较）只能绑定同一组群目标
+    （集合必须一致）；不同群请用独立目录。
 - **改配置或 jobs.json 结构时**，至少同步：`examples/config.example.json`、
   `examples/jobs.example.json`、`docs/USAGE.md` 的配置 / 任务章节、`tests/test_pushrelay.py` 的相关断言。
   本机 `data/config.json`、`data/jobs.json` 不入库，也要手动核对补齐字段。

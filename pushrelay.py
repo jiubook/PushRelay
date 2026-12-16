@@ -100,6 +100,30 @@ def resolve_group(config, group, group_openid):
     return groups[group]
 
 
+def resolve_groups(config, groups=None, group_openids=None):
+    """解析一组目标群，返回 [(标签, openid), ...]。
+
+    只能按群名称或按 openid 指定，二者不能混用；不同名称指向同一 openid
+    或重复 openid 会被拒绝，避免同一条消息重复发到同一群。
+    """
+    names = [str(group) for group in (groups or []) if group]
+    openids = [str(openid) for openid in (group_openids or []) if openid]
+    if not names and not openids:
+        raise PushError("必须提供 --group 或 --group-openid")
+    if names and openids:
+        raise PushError("--group 与 --group-openid 不能同时使用")
+    if names:
+        targets = [(name, resolve_group(config, name, None)) for name in names]
+    else:
+        targets = [("openid", openid) for openid in openids]
+    seen = set()
+    for label, openid in targets:
+        if openid in seen:
+            raise PushError(f"重复的目标群: {label}")
+        seen.add(openid)
+    return targets
+
+
 def _http_json(url, payload, headers, timeout):
     """发一次 POST 并解析 JSON；不打印任何请求内容。"""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -310,14 +334,139 @@ def _release_drain_lock(handle):
         handle.close()
 
 
-def _drain_one(path, token, group_openid, *, sent_dir, failed_dir, timeout,
-               stats, group_label):
-    """处理单个 inbox 文件：读取、发送并归档。"""
+def _inbox_state_dir(inbox_dir):
+    """多群发送状态目录：放在 inbox 同级，避免被 drain 当成待发文件。"""
+    inbox = Path(inbox_dir).resolve()
+    name = inbox.name or "inbox"
+    return inbox.parent / f".{name}.pushrelay-state"
+
+
+def _state_path(state_dir, filename):
+    return Path(state_dir) / f"{filename}.json"
+
+
+def _load_sent_state(state_dir, filename):
+    """读取某条消息已发送到的 openid 集合；状态损坏时按未发送处理（可能重复发送）。"""
+    try:
+        data = json.loads(_state_path(state_dir, filename).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"warn file={filename}: 读取多群发送状态失败，将重新发给全部群: {exc}",
+              file=sys.stderr)
+        return set()
+    sent = data.get("sent") if isinstance(data, dict) else None
+    if not isinstance(sent, list):
+        print(f"warn file={filename}: 多群发送状态格式错误，将重新发给全部群", file=sys.stderr)
+        return set()
+    return {str(value) for value in sent}
+
+
+def _save_sent_state(state_dir, filename, sent_openids):
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tmp = state_dir / f".{filename}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        tmp.write_text(
+            json.dumps({"sent": sorted(sent_openids)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, _state_path(state_dir, filename))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _try_save_sent_state(state_dir, filename, sent_openids):
+    """有已成功目标时保存进度；保存失败只报错，文件仍留在 inbox。"""
+    if not sent_openids:
+        return
+    try:
+        _save_sent_state(state_dir, filename, sent_openids)
+    except OSError as exc:
+        print(f"error file={filename}: 保存多群发送状态失败，下一轮可能重复发送: {exc}",
+              file=sys.stderr)
+
+
+def _remove_sent_state(state_dir, filename):
+    try:
+        _state_path(state_dir, filename).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"warn file={filename}: 删除多群发送状态失败: {exc}", file=sys.stderr)
+
+
+def _cleanup_stale_states(inbox, state_dir):
+    """清理 inbox 中已不存在的消息对应的状态文件。"""
+    state_dir = Path(state_dir)
+    if not state_dir.is_dir():
+        return
+    try:
+        entries = list(state_dir.iterdir())
+    except OSError as exc:
+        print(f"warn: 读取多群发送状态目录失败: {exc}", file=sys.stderr)
+        return
+    for entry in entries:
+        if entry.suffix != ".json":
+            continue
+        message_name = entry.name[:-len(".json")]
+        if (Path(inbox) / message_name).is_file():
+            continue
+        try:
+            entry.unlink()
+        except OSError as exc:
+            print(f"warn state={entry.name}: 清理过期状态失败: {exc}", file=sys.stderr)
+
+
+class _SendPacer:
+    """在相邻两次发送请求之间等待 interval 秒；多群任务也按请求节流。"""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self._started = False
+
+    def wait(self):
+        if self._started and self.interval > 0:
+            time.sleep(self.interval)
+        self._started = True
+
+
+def _print_send_results(path, sent_results):
+    for group_label, result in sent_results:
+        print(f"ok group={group_label} file={path.name} "
+              f"id={result.get('id')} timestamp={result.get('timestamp')}")
+
+
+def _print_send_errors(path, errors, *, multi, keep_in_inbox):
+    for group_label, exc in errors:
+        prefix = (f"error group={group_label} file={path.name}" if multi
+                  else f"error file={path.name}")
+        if exc.retryable and keep_in_inbox:
+            suffix = "（保留在 inbox，下一轮重试）"
+        elif exc.retryable:
+            suffix = "（同批存在不可重试错误，本批按失败处理）"
+        else:
+            suffix = ""
+        print(f"{prefix}: {exc}{suffix}", file=sys.stderr)
+
+
+def _drain_one(path, token, targets, *, sent_dir, failed_dir, state_dir, timeout,
+               stats, pacer):
+    """处理单个 inbox 文件：逐个目标群发送，全部成功才归档到 sent。
+
+    部分群暂时失败时把已成功的群写入状态文件并保留在 inbox，下一轮只补发剩余群；
+    任一业务错误则把整条消息归档到 failed。pacer 在每次真正发请求前节流。
+    """
     try:
         content = _read_inbox_text(path)
     except UnicodeDecodeError as exc:
         stats["failed"] += 1
         print(f"error file={path.name}: 消息文件不是合法 UTF-8: {exc}", file=sys.stderr)
+        _remove_sent_state(state_dir, path.name)
         try:
             _move_file(path, failed_dir)
         except OSError as move_exc:
@@ -331,50 +480,92 @@ def _drain_one(path, token, group_openid, *, sent_dir, failed_dir, timeout,
     if not content.strip():
         stats["failed"] += 1
         print(f"error file={path.name}: 消息内容为空", file=sys.stderr)
+        _remove_sent_state(state_dir, path.name)
         try:
             _move_file(path, failed_dir)
         except OSError as exc:
             print(f"error file={path.name}: 移入 failed 失败: {exc}", file=sys.stderr)
         return
 
-    try:
-        result = _send_group_payload(token, group_openid, content, timeout=timeout)
-    except PushError as exc:
-        if exc.retryable:
-            stats["deferred"] += 1
-            print(f"error file={path.name}: {exc}（保留在 inbox，下一轮重试）", file=sys.stderr)
-        else:
+    multi = len(targets) > 1
+    sent_openids = _load_sent_state(state_dir, path.name)
+    sent_results = []
+    errors = []
+    for group_label, group_openid in targets:
+        if group_openid in sent_openids:
+            continue
+        pacer.wait()
+        try:
+            result = _send_group_payload(token, group_openid, content, timeout=timeout)
+        except PushError as exc:
+            errors.append((group_label, exc))
+            continue
+        sent_openids.add(group_openid)
+        sent_results.append((group_label, result))
+
+    fatal_errors = any(not exc.retryable for _label, exc in errors)
+    retryable_errors = any(exc.retryable for _label, exc in errors)
+    if fatal_errors:
+        # 业务错误不可重试，整条消息归档失败；已成功的群进度只在归档失败时还需保留
+        _print_send_errors(path, errors, multi=multi, keep_in_inbox=False)
+        try:
+            _move_file(path, failed_dir)
+        except OSError as exc:
             stats["failed"] += 1
-            print(f"error file={path.name}: {exc}", file=sys.stderr)
-            try:
-                _move_file(path, failed_dir)
-            except OSError as move_exc:
-                print(f"error file={path.name}: 移入 failed 失败: {move_exc}", file=sys.stderr)
+            print(f"error file={path.name}: 移入 failed 失败: {exc}", file=sys.stderr)
+            _try_save_sent_state(state_dir, path.name, sent_openids)
+            _print_send_results(path, sent_results)
+            return
+        _remove_sent_state(state_dir, path.name)
+        stats["failed"] += 1
+        _print_send_results(path, sent_results)
+        return
+
+    if retryable_errors:
+        _print_send_errors(path, errors, multi=multi, keep_in_inbox=True)
+        stats["deferred"] += 1
+        _try_save_sent_state(state_dir, path.name, sent_openids)
+        _print_send_results(path, sent_results)
         return
 
     try:
         _move_file(path, sent_dir)
     except OSError as exc:
-        # 已发出但归档失败：文件仍在 inbox，下一轮可能重复发送，必须让人看见
+        # 已发出但归档失败：文件仍在 inbox，下一轮按状态文件只补归档，避免重复发送
         stats["failed"] += 1
-        print(f"error file={path.name}: 已发送但移入 sent 失败，下一轮可能重复发送: {exc}",
+        print(f"error file={path.name}: 已发送但移入 sent 失败，下一轮会按发送状态补归档: {exc}",
               file=sys.stderr)
+        _try_save_sent_state(state_dir, path.name, sent_openids)
+        _print_send_results(path, sent_results)
         return
-
+    _remove_sent_state(state_dir, path.name)
     stats["sent"] += 1
-    print(f"ok group={group_label} file={path.name} "
-          f"id={result.get('id')} timestamp={result.get('timestamp')}")
+    _print_send_results(path, sent_results)
 
 
-def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_DIR,
+def _normalize_targets(group_targets, group_label):
+    if isinstance(group_targets, str):
+        return [(str(group_label), group_targets)]
+    targets = [(str(label), str(openid)) for label, openid in group_targets]
+    if not targets:
+        raise PushError("至少需要一个目标群")
+    return targets
+
+
+def drain_inbox(app_id, client_secret, group_targets, *, inbox_dir=DEFAULT_INBOX_DIR,
                 sent_dir=DEFAULT_SENT_DIR, failed_dir=DEFAULT_FAILED_DIR,
                 limit=DEFAULT_DRAIN_LIMIT, interval=DEFAULT_DRAIN_INTERVAL,
                 timeout=DEFAULT_TIMEOUT, dry_run=False, group_label="openid"):
-    """扫描 inbox 逐条发送：成功移 sent，业务错误移 failed，网络错误留在 inbox 下轮重试。"""
+    """扫描 inbox 逐条发送：全部目标群成功移 sent，业务错误移 failed，网络错误留在 inbox 下轮重试。
+
+    group_targets 是 (标签, openid) 序列；也接受单个 openid 字符串（标签用 group_label），
+    以兼容单群调用。
+    """
     if limit < 0:
         raise PushError("limit 不能为负数")
     if not math.isfinite(interval) or interval < 0:
         raise PushError("interval 必须是非负有限数")
+    targets = _normalize_targets(group_targets, group_label)
     inbox = Path(inbox_dir)
     if not inbox.is_dir():
         raise PushError(f"inbox 目录不存在: {inbox}")
@@ -382,6 +573,7 @@ def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_
     for label, archive_dir in (("sent", sent_dir), ("failed", failed_dir)):
         if inbox_real == os.path.normcase(str(Path(archive_dir).resolve())):
             raise PushError(f"inbox 与 {label} 归档目录不能相同: {inbox_dir}")
+    state_dir = _inbox_state_dir(inbox_dir)
 
     if dry_run:
         files = _inbox_files(inbox_dir, limit)
@@ -395,29 +587,31 @@ def drain_inbox(app_id, client_secret, group_openid, *, inbox_dir=DEFAULT_INBOX_
             if not content.strip():
                 print(f"error file={path.name}: 消息内容为空", file=sys.stderr)
                 continue
-            preview = build_send_preview(group_openid, content)
-            preview["file"] = path.name
-            print(json.dumps(preview, ensure_ascii=False, indent=2))
+            for label, openid in targets:
+                preview = build_send_preview(openid, content)
+                preview["group"] = label
+                preview["file"] = path.name
+                print(json.dumps(preview, ensure_ascii=False, indent=2))
         return stats
 
     lock = _acquire_drain_lock(inbox_dir)
     if lock is None:
         return {"total": 0, "sent": 0, "failed": 0, "deferred": 0, "skipped": True}
     try:
+        _cleanup_stale_states(inbox, state_dir)
         files = _inbox_files(inbox_dir, limit)
         stats = {"total": len(files), "sent": 0, "failed": 0, "deferred": 0}
         if not files:
             return stats
 
         token, _expires_in = fetch_access_token(app_id, client_secret, timeout=timeout)
-        for index, path in enumerate(files):
+        pacer = _SendPacer(interval)
+        for path in files:
             _drain_one(
-                path, token, group_openid,
-                sent_dir=sent_dir, failed_dir=failed_dir, timeout=timeout,
-                stats=stats, group_label=group_label,
+                path, token, targets,
+                sent_dir=sent_dir, failed_dir=failed_dir, state_dir=state_dir,
+                timeout=timeout, stats=stats, pacer=pacer,
             )
-            if index < len(files) - 1 and interval > 0:
-                time.sleep(interval)
         return stats
     finally:
         _release_drain_lock(lock)
@@ -429,6 +623,28 @@ def _normalize_job_path(value, workdir):
     if not os.path.isabs(text):
         text = os.path.join(str(workdir), text)
     return os.path.realpath(text)
+
+
+def _job_group_names(job, index, name):
+    """读取任务的群目标：group（字符串）或 groups（非空字符串数组），二选一。"""
+    group = job.get("group")
+    groups = job.get("groups")
+    if groups is not None:
+        if group:
+            raise PushError(f"jobs[{index}] ({name}) 不能同时指定 group 与 groups")
+        if not isinstance(groups, list) or not groups:
+            raise PushError(f"jobs[{index}] ({name}) 的 groups 必须是非空字符串数组")
+        names = []
+        for value in groups:
+            if not isinstance(value, str) or not value.strip():
+                raise PushError(f"jobs[{index}] ({name}) 的 groups 每项必须是非空字符串")
+            names.append(value)
+        if len(set(names)) != len(names):
+            raise PushError(f"jobs[{index}] ({name}) 的 groups 不能重复指定同一个群")
+        return names
+    if not group:
+        raise PushError(f"jobs[{index}] ({name}) 缺少 group 或 groups")
+    return [str(group)]
 
 
 def build_crontab(jobs_path, config_path, *, python=sys.executable,
@@ -465,9 +681,7 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
         fields = cron.split()
         if len(fields) != 5 or not all(_CRON_FIELD_RE.match(field) for field in fields):
             raise PushError(f"jobs[{index}] ({name}) 的 cron 必须是 5 段: {cron!r}")
-        group = job.get("group")
-        if not group:
-            raise PushError(f"jobs[{index}] ({name}) 缺少 group")
+        group_names = _job_group_names(job, index, name)
         job_type = str(job.get("type") or "message").strip().lower()
 
         if job_type == "message":
@@ -480,14 +694,17 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
                 message_path = base / message_path
             message_path = message_path.resolve()
 
-            command = (
-                f"cd {shlex.quote(str(workdir))} && "
-                f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} send "
-                f"--config {shlex.quote(config_text)} "
-                f"--group {shlex.quote(str(group))} "
-                f"--text-file {shlex.quote(str(message_path))} "
-                f">> /proc/1/fd/1 2>&1"
-            )
+            # 每个群单独起一个 send，某个群失败不影响其他群；消息文件只读不消费
+            for group in group_names:
+                command = (
+                    f"cd {shlex.quote(str(workdir))} && "
+                    f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} send "
+                    f"--config {shlex.quote(config_text)} "
+                    f"--group {shlex.quote(str(group))} "
+                    f"--text-file {shlex.quote(str(message_path))} "
+                    f">> /proc/1/fd/1 2>&1"
+                )
+                lines.append(f"{cron} {command}")
         elif job_type == "inbox":
             if job.get("messageFile"):
                 raise PushError(
@@ -507,20 +724,23 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
             if not math.isfinite(interval):
                 raise PushError(f"jobs[{index}] ({name}) 的 interval 必须是有限数")
 
+            targets = frozenset(group_names)
             inbox_key = _normalize_job_path(inbox, workdir)
             owner = inbox_owners.get(inbox_key)
-            if owner is not None and owner != str(group):
+            if owner is not None and owner != targets:
                 raise PushError(
-                    f"jobs[{index}] ({name}) 的 inbox {inbox} 已被群 {owner} 绑定，"
-                    f"不能再配给群 {group}；不同群请使用独立目录"
+                    f"jobs[{index}] ({name}) 的 inbox {inbox} 已绑定群 "
+                    f"{', '.join(sorted(owner))}，不能再配给群 "
+                    f"{', '.join(group_names)}；不同群请使用独立目录"
                 )
-            inbox_owners[inbox_key] = str(group)
+            inbox_owners[inbox_key] = targets
 
+            group_flags = " ".join(f"--group {shlex.quote(str(group))}" for group in group_names)
             command = (
                 f"cd {shlex.quote(str(workdir))} && "
                 f"{shlex.quote(str(python))} {shlex.quote(str(script_path))} drain "
                 f"--config {shlex.quote(config_text)} "
-                f"--group {shlex.quote(str(group))} "
+                f"{group_flags} "
                 f"--inbox {shlex.quote(inbox)} "
                 f"--sent {shlex.quote(sent)} "
                 f"--failed {shlex.quote(failed)} "
@@ -528,9 +748,9 @@ def build_crontab(jobs_path, config_path, *, python=sys.executable,
                 f"--interval {interval:g} "
                 f">> /proc/1/fd/1 2>&1"
             )
+            lines.append(f"{cron} {command}")
         else:
             raise PushError(f"jobs[{index}] ({name}) 的 type 未知: {job_type}")
-        lines.append(f"{cron} {command}")
     return "\n".join(lines) + "\n"
 
 
@@ -554,8 +774,10 @@ def build_parser():
 
     drain_parser = sub.add_parser("drain", help="扫描 inbox 目录，逐条发送并归档")
     drain_parser.add_argument("--config", default=None, help="配置文件路径")
-    drain_parser.add_argument("--group", default=None, help="配置中的群名称")
-    drain_parser.add_argument("--group-openid", dest="group_openid", default=None, help="群 openid")
+    drain_parser.add_argument("--group", action="append", default=None,
+                              help="配置中的群名称，可重复指定多个")
+    drain_parser.add_argument("--group-openid", dest="group_openid", action="append", default=None,
+                              help="群 openid，可重复指定多个")
     drain_parser.add_argument("--inbox", default=DEFAULT_INBOX_DIR, help="待发消息目录")
     drain_parser.add_argument("--sent", default=DEFAULT_SENT_DIR, help="发送成功归档目录")
     drain_parser.add_argument("--failed", default=DEFAULT_FAILED_DIR, help="发送失败归档目录")
@@ -611,11 +833,11 @@ def cmd_crontab(args):
 
 def cmd_drain(args):
     config = load_config(resolve_config_path(args.config))
-    group_openid = resolve_group(config, args.group, args.group_openid)
+    targets = resolve_groups(config, args.group, args.group_openid)
     stats = drain_inbox(
         config.get("appId"),
         config.get("clientSecret"),
-        group_openid,
+        targets,
         inbox_dir=args.inbox,
         sent_dir=args.sent,
         failed_dir=args.failed,
@@ -623,7 +845,6 @@ def cmd_drain(args):
         interval=args.interval,
         timeout=args.timeout,
         dry_run=args.dry_run,
-        group_label=args.group if args.group else "openid",
     )
     if stats.get("skipped"):
         print("drain: 已有另一个 drain 在运行，跳过本轮")

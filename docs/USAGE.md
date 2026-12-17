@@ -301,7 +301,7 @@ python pushrelay.py crontab --jobs examples\jobs.example.json --config data\conf
 | --- | --- |
 | `--config PATH` | 配置文件路径；缺省按[配置](#配置)的优先级解析 |
 | `--group NAME` | 配置中的群名称；可重复指定多个，按出现顺序发送 |
-| `--group-openid OPENID` | 直接指定群 openid；可重复指定多个；不能与 `--group` 同时使用；至少提供其中一种 |
+| `--group-openid OPENID` | 直接指定群 openid；可重复指定多个；同时提供 `--group` 时以 openid 为准（沿用旧版行为）；至少提供其中一种 |
 | `--inbox DIR` | 待发消息目录，默认 `/notify/inbox` |
 | `--sent DIR` | 发送成功归档目录，默认 `/notify/sent` |
 | `--failed DIR` | 发送失败归档目录，默认 `/notify/failed` |

@@ -1054,7 +1054,7 @@ def build_parser():
     drain_parser.add_argument("--group", action="append", default=None,
                               help="配置中的群名称，可重复指定多个")
     drain_parser.add_argument("--group-openid", dest="group_openid", action="append", default=None,
-                              help="群 openid，可重复指定多个")
+                              help="群 openid，可重复指定多个；同时提供时优先于 --group")
     drain_parser.add_argument("--inbox", default=DEFAULT_INBOX_DIR, help="待发消息目录")
     drain_parser.add_argument("--sent", default=DEFAULT_SENT_DIR, help="发送成功归档目录")
     drain_parser.add_argument("--failed", default=DEFAULT_FAILED_DIR, help="发送失败归档目录")
@@ -1110,7 +1110,11 @@ def cmd_crontab(args):
 
 def cmd_drain(args):
     config = load_config(resolve_config_path(args.config))
-    targets = resolve_groups(config, args.group, args.group_openid)
+    if args.group_openid:
+        # 沿用旧版：显式 openid 优先于 --group，避免已有脚本同时传两者时直接失败
+        targets = resolve_groups(config, None, args.group_openid)
+    else:
+        targets = resolve_groups(config, args.group, None)
     stats = drain_inbox(
         config.get("appId"),
         config.get("clientSecret"),

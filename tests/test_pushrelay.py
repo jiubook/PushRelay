@@ -703,6 +703,30 @@ class DrainTests(unittest.TestCase):
             self.assertFalse(pushrelay._inbox_state_dir(inbox).exists())
             self.assertFalse((inbox.parent / f".{inbox.name}.pushrelay-drain.lock").exists())
 
+    def test_cli_drain_openid_overrides_group_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            write_json(
+                config_path,
+                {"appId": "YOUR_APP_ID", "clientSecret": "YOUR_APP_SECRET",
+                 "groups": {"news": "GROUP_G1", "other": "GROUP_G2"}},
+            )
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("hello", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(pushrelay, "_http_json", side_effect=AssertionError("不应联网")):
+                with redirect_stdout(out):
+                    code = pushrelay.main([
+                        "drain", "--dry-run", "--config", str(config_path),
+                        "--group", "news", "--group", "other",
+                        "--group-openid", "GROUP_G2",
+                        "--inbox", str(inbox), "--sent", str(sent), "--failed", str(failed),
+                    ])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().count('"method": "POST"'), 1)
+            self.assertIn("GROUP_G2", out.getvalue())
+            self.assertNotIn("GROUP_G1", out.getvalue())
+
     def test_state_filename_is_bounded(self):
         state_path = pushrelay._state_path(Path("state"), "a" * 300 + ".txt")
         self.assertTrue(state_path.name.endswith(".json"))

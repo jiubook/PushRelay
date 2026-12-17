@@ -676,6 +676,25 @@ class DrainTests(unittest.TestCase):
         self.assertTrue(state_path.name.endswith(".json"))
         self.assertLessEqual(len(state_path.name), 80)
         self.assertNotIn("aaaa", state_path.name)
+        # POSIX 非 UTF-8 文件名解码后会带 surrogate，哈希不能因此抛 UnicodeEncodeError
+        self.assertTrue(pushrelay._state_path(Path("state"), "a\udcff.txt").name.endswith(".json"))
+
+    def test_state_roundtrip_with_non_utf8_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / ".inbox.pushrelay-state"
+            filename = "a\udcff.txt"
+            digest = pushrelay._content_digest("news")
+            pushrelay._save_state(state_dir, filename, digest, ["G1", "G2"], {"G1"})
+            state_files = list(state_dir.iterdir())
+            self.assertEqual(len(state_files), 1)
+            raw = state_files[0].read_text(encoding="utf-8")
+            self.assertIn("\\udcff", raw)
+            sent, failed, targets_changed = pushrelay._load_state(
+                state_dir, filename, digest, ["G1", "G2"]
+            )
+        self.assertEqual(sent, {"G1"})
+        self.assertFalse(failed)
+        self.assertFalse(targets_changed)
 
     def test_load_state_handles_invalid_utf8(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -684,9 +703,12 @@ class DrainTests(unittest.TestCase):
             pushrelay._state_path(state_dir, "a.txt").write_bytes(b"\xff\xfe")
             err = io.StringIO()
             with redirect_stderr(err):
-                sent, failed = pushrelay._load_state(state_dir, "a.txt", "digest")
+                sent, failed, targets_changed = pushrelay._load_state(
+                    state_dir, "a.txt", "digest", ["G1"]
+                )
         self.assertEqual(sent, set())
         self.assertFalse(failed)
+        self.assertFalse(targets_changed)
         self.assertIn("读取多群发送状态失败", err.getvalue())
 
     def test_invalid_utf8_state_does_not_abort_drain(self):
@@ -791,6 +813,128 @@ class DrainTests(unittest.TestCase):
                 [("G1", "new"), ("G2", "new")],
             )
             self.assertEqual([path.name for path in sent.iterdir()], ["a.txt"])
+
+    def test_target_set_change_keeps_message_for_original_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            full_targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay,
+                    "_send_group_payload",
+                    side_effect=[{"id": "m1", "timestamp": "t1"},
+                                 pushrelay.PushError("net", retryable=True)],
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        stats1 = pushrelay.drain_inbox(
+                            "app", "secret", full_targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats1["deferred"], 1)
+            state_path = pushrelay._state_path(pushrelay._inbox_state_dir(inbox), "a.txt")
+
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    side_effect=AssertionError("目标集合变化时不应发送"),
+                ):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        stats2 = pushrelay.drain_inbox(
+                            "app", "secret", [("g1", "G1")], inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats2["failed"], 1)
+            self.assertTrue((inbox / "a.txt").exists())
+            self.assertTrue(state_path.exists())
+            self.assertFalse(sent.exists())
+            self.assertIn("目标群集合与当前任务不一致", err.getvalue())
+
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    return_value={"id": "m2", "timestamp": "t2"},
+                ) as send:
+                    with redirect_stderr(io.StringIO()):
+                        stats3 = pushrelay.drain_inbox(
+                            "app", "secret", full_targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats3["sent"], 1)
+            self.assertEqual([call.args[1] for call in send.call_args_list], ["G2"])
+            self.assertTrue((sent / "a.txt").exists())
+            self.assertFalse(state_path.exists())
+
+    def test_terminal_failure_does_not_archive_under_changed_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    side_effect=[{"id": "m1", "timestamp": "t1"},
+                                 pushrelay.PushError("bad", err_code=40034105)],
+                ):
+                    with mock.patch.object(pushrelay, "_move_file", side_effect=OSError("disk full")):
+                        with redirect_stderr(io.StringIO()):
+                            stats1 = pushrelay.drain_inbox(
+                                "app", "secret", targets, inbox_dir=str(inbox),
+                                sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                            )
+            self.assertEqual(stats1["failed"], 1)
+            state_path = pushrelay._state_path(pushrelay._inbox_state_dir(inbox), "a.txt")
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    side_effect=AssertionError("目标集合变化时不应发送"),
+                ):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        stats2 = pushrelay.drain_inbox(
+                            "app", "secret", [("g2", "G2")], inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats2["failed"], 1)
+            self.assertTrue((inbox / "a.txt").exists())
+            self.assertTrue(state_path.exists())
+            self.assertFalse(failed.exists())
+            self.assertIn("目标群集合与当前任务不一致", err.getvalue())
+
+    def test_progress_is_saved_after_each_group_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    side_effect=[{"id": "m1", "timestamp": "t1"}, KeyboardInterrupt()],
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        pushrelay.drain_inbox(
+                            "app", "secret", targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            state_path = pushrelay._state_path(pushrelay._inbox_state_dir(inbox), "a.txt")
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["sent"], ["G1"])
+            self.assertEqual(state["targets"], ["G1", "G2"])
+            self.assertFalse(state["failed"])
+
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    return_value={"id": "m2", "timestamp": "t2"},
+                ) as send:
+                    stats = pushrelay.drain_inbox(
+                        "app", "secret", targets, inbox_dir=str(inbox),
+                        sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                    )
+            self.assertEqual(stats["sent"], 1)
+            self.assertEqual([call.args[1] for call in send.call_args_list], ["G2"])
+            self.assertTrue((sent / "a.txt").exists())
 
     def test_drain_help_describes_per_request_interval(self):
         out = io.StringIO()
@@ -1044,6 +1188,22 @@ class CrontabTests(unittest.TestCase):
             )
             with self.assertRaises(pushrelay.PushError):
                 pushrelay.build_crontab(jobs_path, "/data/config.json")
+
+    def test_build_crontab_rejects_falsy_group_key_together_with_groups(self):
+        for bad_group in (None, "", False):
+            with self.subTest(group=bad_group):
+                with tempfile.TemporaryDirectory() as tmp:
+                    jobs_path = Path(tmp) / "jobs.json"
+                    write_json(
+                        jobs_path,
+                        {"jobs": [{
+                            "name": "bad", "cron": "0 8 * * *",
+                            "group": bad_group, "groups": ["news"],
+                            "messageFile": "m.txt",
+                        }]},
+                    )
+                    with self.assertRaises(pushrelay.PushError):
+                        pushrelay.build_crontab(jobs_path, "/data/config.json")
 
     def test_build_crontab_rejects_bad_groups_values(self):
         for bad_groups in (None, [], "daily", ["daily", "daily"], ["daily", ""], [1]):

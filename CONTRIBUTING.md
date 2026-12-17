@@ -185,7 +185,8 @@ pushrelay/
 - `config.json` 顶层字段：`appId`、`clientSecret`、`groups`（群名称 → `group_openid`）；
   顶层与 `groups` 类型不对要抛 `PushError`，不要静默当成空配置。
 - `jobs.json` 必须是非空 `jobs` 数组；每项需要合法的 5 段 `cron`，并用 `group`（单个群名称）或
-  `groups`（非空、无重复的群名称数组）指定目标群，二者不能同时指定。
+  `groups`（非空、无重复的群名称数组）指定目标群，二者不能同时指定；群名必须是非空、首尾无空白的
+  字符串，多群任务生成 crontab 时会读取配置校验群名，并去掉映射到同一 openid 的重复目标。
   - 不写 `type` 或写 `message` 是定时文本任务，必须有 `messageFile`（相对路径按 `jobs.json` 所在目录解析）；
     多群任务为每个群各生成一条 `send`。
   - `"type": "inbox"` 是队列任务，`inbox` / `sent` / `failed` / `limit` / `interval` 可省略并使用默认值；
@@ -194,11 +195,15 @@ pushrelay/
     仅可重试错误时留在 inbox，已成功的群写状态文件（inbox 同级 `.<inbox 名>.pushrelay-state/`，
     文件名用消息名哈希，并记录内容哈希、目标群集合与终态失败；多群每成功一个群立即落盘），
     下一轮只补发剩余群；不可重试失败后移入 `failed/` 也失败时，下一轮只补归档、不再重发；
-    当前目标群集合与状态不一致时保留消息与状态在 inbox 并报错，不发送也不归档。
+    当前目标群集合与状态不一致时保留消息与状态在 inbox 并报错，不发送也不归档。状态还记录文件大小
+    与 mtime 以区分同名同内容的新消息；inbox 级目标群绑定保存在状态目录的 `targets` 文件，多群首次
+    非 dry-run drain 写入，之后每次 drain 必须一致，不随消息归档删除，换目标需先停 drain 后人工清理。
+    状态清理/删除失败计入 `stats["errors"]` 并使命令非 0 退出。
   - `limit` 必须是非负整数，`interval` 必须是非负有限数（按每次发送请求节流）；非法值在生成 crontab 时拒绝，
     不要留给运行期才炸。
   - 同一 inbox（相对路径按命令的 `workdir` 解析并解析符号链接后比较）只能绑定同一组群目标
     （集合必须一致）；不同群请用独立目录。
+- crontab 参数统一经 `_cron_quote` 引用，换行、NUL 与 `%` 会被拒绝，避免破坏 crontab 行或注入。
 - **改配置或 jobs.json 结构时**，至少同步：`examples/config.example.json`、
   `examples/jobs.example.json`、`docs/USAGE.md` 的配置 / 任务章节、`tests/test_pushrelay.py` 的相关断言。
   本机 `data/config.json`、`data/jobs.json` 不入库，也要手动核对补齐字段。

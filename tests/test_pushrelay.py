@@ -84,13 +84,15 @@ class ConfigAndGroupTests(unittest.TestCase):
                     pushrelay.resolve_groups(config, names, openids)
 
     def test_resolve_group_rejects_non_string_or_blank_openid(self):
-        config = {"groups": {"daily": 123, "blank": " "}}
-        for name in ("daily", "blank"):
+        config = {"groups": {"daily": 123, "blank": " ", "padded": " G1 "}}
+        for name in ("daily", "blank", "padded"):
             with self.subTest(name=name):
                 with self.assertRaises(pushrelay.PushError):
                     pushrelay.resolve_group(config, name, None)
                 with self.assertRaises(pushrelay.PushError):
                     pushrelay.resolve_groups(config, [name], None)
+        with self.assertRaises(pushrelay.PushError):
+            pushrelay.resolve_group({"groups": {"daily": "G1"}}, None, " G1 ")
 
     def test_env_overrides_config_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -991,6 +993,16 @@ class DrainTests(unittest.TestCase):
 
             (inbox / "b.txt").write_text("second", encoding="utf-8")
             with mock.patch.object(
+                pushrelay, "_http_json", side_effect=AssertionError("不应联网")
+            ):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(pushrelay.PushError):
+                        pushrelay.drain_inbox(
+                            "app", "secret", [("g1", "G1")], inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                            dry_run=True,
+                        )
+            with mock.patch.object(
                 pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
             ):
                 with mock.patch.object(
@@ -1267,6 +1279,48 @@ class DrainTests(unittest.TestCase):
                     )
             self.assertEqual(stats["sent"], 1)
             self.assertEqual(len(list(sent.iterdir())), 1)
+
+    def test_display_name_escapes_control_chars(self):
+        self.assertEqual(pushrelay._display_name("a\nb\tc"), "a\\x0ab\\x09c")
+        self.assertEqual(pushrelay._display_name("a\udcff.txt"), "a\\udcff.txt")
+
+    def test_state_save_failure_is_counted_as_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    return_value={"id": "m", "timestamp": "t"},
+                ):
+                    with mock.patch.object(pushrelay, "_save_state", side_effect=OSError("disk full")):
+                        with redirect_stderr(io.StringIO()) as err:
+                            stats = pushrelay.drain_inbox(
+                                "app", "secret", [("g1", "G1"), ("g2", "G2")],
+                                inbox_dir=str(inbox), sent_dir=str(sent),
+                                failed_dir=str(failed), limit=5, interval=0,
+                            )
+            self.assertEqual(stats["sent"], 1)
+            self.assertEqual(stats.get("errors"), 2)
+            self.assertIn("保存多群发送状态失败", err.getvalue())
+
+    def test_cleanup_removes_stale_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, _sent, _failed = self._dirs(tmp)
+            state_dir = pushrelay._inbox_state_dir(inbox)
+            state_dir.mkdir()
+            state_tmp = state_dir / ".state-1-2.tmp"
+            targets_tmp = state_dir / ".targets-1-2.tmp"
+            other_tmp = state_dir / "other.tmp"
+            binding = pushrelay._target_binding_path(state_dir)
+            for path in (state_tmp, targets_tmp, other_tmp, binding):
+                path.write_text("x", encoding="utf-8")
+            failures = pushrelay._cleanup_stale_states(inbox, state_dir)
+            self.assertEqual(failures, 0)
+            self.assertFalse(state_tmp.exists())
+            self.assertFalse(targets_tmp.exists())
+            self.assertTrue(other_tmp.exists())
+            self.assertTrue(binding.exists())
 
     def test_drain_help_describes_per_request_interval(self):
         out = io.StringIO()
@@ -1658,6 +1712,41 @@ class CrontabTests(unittest.TestCase):
             )
             with self.assertRaises(pushrelay.PushError):
                 pushrelay.build_crontab(jobs_path, config_path)
+
+    def test_build_crontab_rejects_non_utf8_config_for_multi_group_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            jobs_path = tmp_path / "jobs.json"
+            config_path = tmp_path / "config.json"
+            config_path.write_bytes(b"\xff\xfe")
+            write_json(
+                jobs_path,
+                {"jobs": [{
+                    "name": "morning", "cron": "0 8 * * *",
+                    "groups": ["daily", "news"], "messageFile": "m.txt",
+                }]},
+            )
+            with self.assertRaises(pushrelay.PushError):
+                pushrelay.build_crontab(jobs_path, config_path)
+
+    def test_build_crontab_shared_inbox_allows_alias_names_same_openid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            jobs_path = tmp_path / "jobs.json"
+            config_path = tmp_path / "config.json"
+            write_config(config_path, {"daily": "G1", "alias": "G1"})
+            write_json(
+                jobs_path,
+                {"jobs": [
+                    {"name": "news-a", "cron": "*/2 * * * *", "type": "inbox",
+                     "groups": ["daily", "alias"], "inbox": "/notify/inbox"},
+                    {"name": "news-b", "cron": "*/3 * * * *", "type": "inbox",
+                     "groups": ["alias", "daily"], "inbox": "/notify/inbox"},
+                ]},
+            )
+            with redirect_stderr(io.StringIO()):
+                crontab = pushrelay.build_crontab(jobs_path, config_path)
+            self.assertEqual(len(crontab.splitlines()), 2)
 
     def test_build_crontab_rejects_null_groups_even_with_group(self):
         with tempfile.TemporaryDirectory() as tmp:

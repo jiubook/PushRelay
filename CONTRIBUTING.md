@@ -347,16 +347,16 @@ PR 只跑 `ci.yml` 的检查；不要偷偷往 PR 流水线里加别的门禁。
 推送一个 `v主.次.修订` 形式的 tag，`.github/workflows/release.yml` 会自动完成：
 
 1. 复用 `ci.yml` 跑编译检查、unittest 与 `entrypoint.sh` 语法检查
-2. 构建镜像并推送到 `ghcr.io/jiubook/pushrelay`，标签为 `0.1.0`、`0.1`、`latest`
-3. 生成未压缩离线镜像包 `pushrelay-v0.1.0.tar`
+2. 构建镜像并推送到 `ghcr.io/jiubook/pushrelay`，标签为 `0.2.0`、`0.2`、`latest`
+3. 生成未压缩离线镜像包 `pushrelay-v0.2.0.tar`
 4. 创建 GitHub Release，自动生成变更说明并挂上离线包
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-- 只接受 `v0.1.0` 及 `v0.1.0-rc1` 这类形式；预发布（`-rc`）只推 `0.1.0-rc1`，不覆盖 `0.1` 和 `latest`，
+- 只接受 `v0.2.0` 及 `v0.2.0-rc1` 这类形式；预发布（`-rc`）只推 `0.2.0-rc1`，不覆盖 `0.2` 和 `latest`，
   这是预期行为，不要「修正」它。
 - 镜像目前只出 `linux/amd64`；GHCR 不接受大写镜像名，workflow 会把仓库名转小写。
 - 离线包刻意不压缩：部分内网 / 私有云平台与国产容器引擎的「导入镜像」只收未压缩 tar。

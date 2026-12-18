@@ -342,17 +342,17 @@ python pushrelay.py crontab --jobs examples\jobs.example.json --config data\conf
 
 ```bash
 # 直接拉取 GHCR 镜像
-docker pull ghcr.io/jiubook/pushrelay:0.1.0
+docker pull ghcr.io/jiubook/pushrelay:0.2.0
 
 # 或在 NAS 上用 release compose（不在本地构建）
-PUSHRELAY_VERSION=0.1.0 docker compose -f docker-compose.release.yml up -d
+PUSHRELAY_VERSION=0.2.0 docker compose -f docker-compose.release.yml up -d
 
 # 离线包（未压缩 tar）
-docker load -i pushrelay-v0.1.0.tar
+docker load -i pushrelay-v0.2.0.tar
 ```
 
-- 正式版镜像标签：`0.1.0`、`0.1`、`latest`；预发布（如 `v0.1.0-rc1`）只推 `0.1.0-rc1`，
-  不覆盖 `0.1` 与 `latest`。
+- 正式版镜像标签：`0.2.0`、`0.2`、`latest`；预发布（如 `v0.2.0-rc1`）只推 `0.2.0-rc1`，
+  不覆盖 `0.2` 与 `latest`。
 - 镜像目前只出 `linux/amd64`。
 - 离线包名为 `pushrelay-v<tag>.tar`，由发布流水线在 GitHub Release 上自动挂出。
 - `docker-compose.release.yml` 同样把 `../MCTTK/output/notify` 挂到容器 `/notify`；路径不同就改那一行。

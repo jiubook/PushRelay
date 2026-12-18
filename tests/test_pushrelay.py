@@ -494,23 +494,29 @@ class DrainTests(unittest.TestCase):
             inbox, sent, failed = self._dirs(tmp)
             (inbox / "a.txt").write_text("a", encoding="utf-8")
             (inbox / "b.txt").write_text("b", encoding="utf-8")
+            events = []
+            responses = iter([
+                (200, {"err_code": 40034105, "message": "no permission"}),
+                (200, {"id": "m", "timestamp": "t"}),
+            ])
+
+            def fake_http(url, payload, headers, timeout):
+                events.append("post")
+                return next(responses)
+
+            def fake_sleep(seconds):
+                events.append(f"sleep:{seconds:g}")
+
             with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
-                with mock.patch.object(
-                    pushrelay,
-                    "_http_json",
-                    side_effect=[
-                        (200, {"err_code": 40034105, "message": "no permission"}),
-                        (200, {"id": "m", "timestamp": "t"}),
-                    ],
-                ):
-                    with mock.patch.object(pushrelay.time, "sleep") as sleep:
+                with mock.patch.object(pushrelay, "_http_json", side_effect=fake_http):
+                    with mock.patch.object(pushrelay.time, "sleep", side_effect=fake_sleep):
                         stats = pushrelay.drain_inbox(
                             "app", "secret", "G1", inbox_dir=str(inbox),
                             sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=2.5,
                         )
             self.assertEqual(stats["sent"], 1)
             self.assertEqual(stats["failed"], 1)
-            self.assertEqual(sleep.call_args_list, [mock.call(2.5)])
+            self.assertEqual(events, ["post", "sleep:2.5", "post"])
 
     def test_non_finite_interval_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -666,45 +672,57 @@ class DrainTests(unittest.TestCase):
             inbox, sent, failed = self._dirs(tmp)
             (inbox / "a.txt").write_text("news", encoding="utf-8")
             targets = [("g1", "G1"), ("g2", "G2")]
+            events = []
+            responses = iter([
+                (200, {"id": "m1", "timestamp": "t1"}),
+                (200, {"id": "m2", "timestamp": "t2"}),
+            ])
+
+            def fake_http(url, payload, headers, timeout):
+                events.append("post")
+                return next(responses)
+
+            def fake_sleep(seconds):
+                events.append(f"sleep:{seconds:g}")
+
             with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
-                with mock.patch.object(
-                    pushrelay,
-                    "_http_json",
-                    side_effect=[
-                        (200, {"id": "m1", "timestamp": "t1"}),
-                        (200, {"id": "m2", "timestamp": "t2"}),
-                    ],
-                ):
-                    with mock.patch.object(pushrelay.time, "sleep") as sleep:
+                with mock.patch.object(pushrelay, "_http_json", side_effect=fake_http):
+                    with mock.patch.object(pushrelay.time, "sleep", side_effect=fake_sleep):
                         stats = pushrelay.drain_inbox(
                             "app", "secret", targets, inbox_dir=str(inbox),
                             sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=2.5,
                         )
             self.assertEqual(stats["sent"], 1)
-            self.assertEqual(sleep.call_args_list, [mock.call(2.5)])
+            self.assertEqual(events, ["post", "sleep:2.5", "post"])
 
     def test_interval_applied_before_retry_post(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox, sent, failed = self._dirs(tmp)
             (inbox / "a.txt").write_text("news", encoding="utf-8")
+            events = []
+            responses = iter([
+                (429, {"message": "rate limited"}),
+                (200, {"id": "m", "timestamp": "t"}),
+            ])
+
+            def fake_http(url, payload, headers, timeout):
+                events.append("post")
+                return next(responses)
+
+            def fake_sleep(seconds):
+                events.append(f"sleep:{seconds:g}")
+
             with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
-                with mock.patch.object(
-                    pushrelay,
-                    "_http_json",
-                    side_effect=[
-                        (429, {"message": "rate limited"}),
-                        (200, {"id": "m", "timestamp": "t"}),
-                    ],
-                ):
+                with mock.patch.object(pushrelay, "_http_json", side_effect=fake_http):
                     with mock.patch.object(pushrelay, "RETRY_BACKOFF", 0.0):
-                        with mock.patch.object(pushrelay.time, "sleep") as sleep:
+                        with mock.patch.object(pushrelay.time, "sleep", side_effect=fake_sleep):
                             stats = pushrelay.drain_inbox(
                                 "app", "secret", "G1", inbox_dir=str(inbox),
                                 sent_dir=str(sent), failed_dir=str(failed),
                                 limit=5, interval=2.5,
                             )
             self.assertEqual(stats["sent"], 1)
-            self.assertEqual(sleep.call_args_list, [mock.call(0.0), mock.call(2.5)])
+            self.assertEqual(events, ["post", "sleep:0", "sleep:2.5", "post"])
 
     def test_token_request_is_not_paced(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -779,6 +797,39 @@ class DrainTests(unittest.TestCase):
             self.assertIn("GROUP_G2", out.getvalue())
             self.assertNotIn("GROUP_G1", out.getvalue())
 
+    def test_cli_drain_empty_single_openid_falls_back_to_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            write_json(
+                config_path,
+                {"appId": "YOUR_APP_ID", "clientSecret": "YOUR_APP_SECRET",
+                 "groups": {"news": "GROUP_G1", "other": "GROUP_G2"}},
+            )
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("hello", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(pushrelay, "_http_json", side_effect=AssertionError("不应联网")):
+                with redirect_stdout(out):
+                    code = pushrelay.main([
+                        "drain", "--dry-run", "--config", str(config_path),
+                        "--group", "news", "--group-openid", "",
+                        "--inbox", str(inbox), "--sent", str(sent), "--failed", str(failed),
+                    ])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().count('"method": "POST"'), 1)
+            self.assertIn("GROUP_G1", out.getvalue())
+            self.assertNotIn("GROUP_G2", out.getvalue())
+
+            with mock.patch.object(pushrelay, "_http_json", side_effect=AssertionError("不应联网")):
+                with redirect_stderr(io.StringIO()):
+                    code2 = pushrelay.main([
+                        "drain", "--dry-run", "--config", str(config_path),
+                        "--group", "news",
+                        "--group-openid", "", "--group-openid", "GROUP_G2",
+                        "--inbox", str(inbox), "--sent", str(sent), "--failed", str(failed),
+                    ])
+            self.assertEqual(code2, 1)
+
     def test_state_filename_is_bounded(self):
         state_path = pushrelay._state_path(Path("state"), "a" * 300 + ".txt")
         self.assertTrue(state_path.name.endswith(".json"))
@@ -792,13 +843,14 @@ class DrainTests(unittest.TestCase):
             state_dir = Path(tmp) / ".inbox.pushrelay-state"
             filename = "a\udcff.txt"
             digest = pushrelay._content_digest("news")
-            pushrelay._save_state(state_dir, filename, digest, (4, 100), ["G1", "G2"], {"G1"})
+            pushrelay._save_state(state_dir, filename, digest, (4, 100, 7, 8, 9),
+                                  ["G1", "G2"], {"G1"})
             state_files = list(state_dir.iterdir())
             self.assertEqual(len(state_files), 1)
             raw = state_files[0].read_text(encoding="utf-8")
             self.assertIn("\\udcff", raw)
             sent, rejected, failed, targets_changed, unreadable = pushrelay._load_state(
-                state_dir, filename, digest, (4, 100), ["G1", "G2"]
+                state_dir, filename, digest, (4, 100, 7, 8, 9), ["G1", "G2"]
             )
         self.assertEqual(sent, {"G1"})
         self.assertEqual(rejected, set())
@@ -814,7 +866,7 @@ class DrainTests(unittest.TestCase):
             err = io.StringIO()
             with redirect_stderr(err):
                 sent, rejected, failed, targets_changed, unreadable = pushrelay._load_state(
-                    state_dir, "a.txt", "digest", (0, 0), ["G1"]
+                    state_dir, "a.txt", "digest", (0, 0, 0, 0, 0), ["G1"]
                 )
         self.assertEqual(sent, set())
         self.assertEqual(rejected, set())
@@ -913,6 +965,55 @@ class DrainTests(unittest.TestCase):
             self.assertTrue((sent / "a.txt").exists())
             self.assertFalse(state_path.exists())
 
+    def test_message_state_read_error_counted_when_cleanup_succeeded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay,
+                    "_send_group_payload",
+                    side_effect=[
+                        {"id": "m1", "timestamp": "t1"},
+                        pushrelay.PushError("net", retryable=True),
+                    ],
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        pushrelay.drain_inbox(
+                            "app", "secret", targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            state_path = pushrelay._state_path(pushrelay._inbox_state_dir(inbox), "a.txt")
+            real_read_text = Path.read_text
+            reads = {"state": 0}
+
+            def fail_after_cleanup(path_self, *args, **kwargs):
+                if path_self == state_path:
+                    reads["state"] += 1
+                    if reads["state"] >= 2:
+                        raise PermissionError("denied")
+                return real_read_text(path_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", fail_after_cleanup):
+                with mock.patch.object(
+                    pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
+                ):
+                    with mock.patch.object(
+                        pushrelay, "_send_group_payload", side_effect=AssertionError("不应发送")
+                    ) as send:
+                        with redirect_stderr(io.StringIO()):
+                            stats = pushrelay.drain_inbox(
+                                "app", "secret", targets, inbox_dir=str(inbox),
+                                sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                            )
+            self.assertFalse(send.called)
+            self.assertEqual(stats["failed"], 1)
+            self.assertEqual(stats.get("errors"), 1)
+            self.assertTrue((inbox / "a.txt").exists())
+            self.assertTrue(state_path.exists())
+            self.assertEqual(reads["state"], 2)
+
     def test_terminal_failure_is_persisted_and_only_archives_failed_next_round(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox, sent, failed = self._dirs(tmp)
@@ -988,16 +1089,43 @@ class DrainTests(unittest.TestCase):
                     pushrelay, "_send_group_payload",
                     return_value={"id": "m3", "timestamp": "t3"},
                 ) as send:
-                    with redirect_stderr(io.StringIO()):
+                    with redirect_stderr(io.StringIO()) as err2:
                         stats = pushrelay.drain_inbox(
                             "app", "secret", targets, inbox_dir=str(inbox),
                             sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
                         )
             self.assertEqual([call.args[1] for call in send.call_args_list], ["G3"])
+            self.assertIn("本轮补发剩余目标后仍归档到 failed", err2.getvalue())
+            self.assertNotIn("本轮只补归档到 failed", err2.getvalue())
             self.assertEqual(stats["failed"], 1)
             self.assertEqual([path.name for path in failed.iterdir()], ["a.txt"])
             self.assertFalse(sent.exists())
             self.assertFalse(state_path.exists())
+
+    def test_rejected_save_failure_stops_remaining_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    side_effect=pushrelay.PushError("bad", err_code=40034105),
+                ) as send:
+                    with mock.patch.object(
+                        pushrelay, "_save_state", side_effect=OSError("disk full")
+                    ):
+                        with redirect_stderr(io.StringIO()) as err:
+                            stats = pushrelay.drain_inbox(
+                                "app", "secret", targets, inbox_dir=str(inbox),
+                                sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                            )
+            self.assertEqual([call.args[1] for call in send.call_args_list], ["G1"])
+            self.assertEqual(stats["failed"], 1)
+            self.assertEqual(stats.get("errors"), 1)
+            self.assertIn("保存多群发送状态失败", err.getvalue())
+            self.assertEqual([path.name for path in failed.iterdir()], ["a.txt"])
+            self.assertFalse(sent.exists())
 
     def test_state_is_bound_to_message_content(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1428,6 +1556,71 @@ class DrainTests(unittest.TestCase):
             self.assertTrue(binding_path.exists())
             self.assertTrue((sent / "a.txt").exists())
 
+    def test_binding_precheck_covers_pending_messages_beyond_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            (inbox / "b.txt").write_text("news", encoding="utf-8")
+            state_dir = pushrelay._inbox_state_dir(inbox)
+            b_stat = (inbox / "b.txt").stat()
+            pushrelay._save_state(
+                state_dir, "b.txt", pushrelay._content_digest("news"),
+                pushrelay._file_identity(b_stat), ["G1", "G2", "G3"], {"G1"},
+            )
+            with mock.patch.object(
+                pushrelay, "fetch_access_token", side_effect=AssertionError("不应取 token")
+            ):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload", side_effect=AssertionError("不应发送")
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(pushrelay.PushError) as ctx:
+                            pushrelay.drain_inbox(
+                                "app", "secret", [("g1", "G1"), ("g2", "G2")],
+                                inbox_dir=str(inbox), sent_dir=str(sent),
+                                failed_dir=str(failed), limit=1, interval=0,
+                            )
+            self.assertIn("未写入新的目标群绑定", str(ctx.exception))
+            self.assertFalse(pushrelay._target_binding_path(state_dir).exists())
+            self.assertTrue((inbox / "a.txt").exists())
+            self.assertTrue((inbox / "b.txt").exists())
+
+    def test_unrelated_unreadable_state_does_not_block_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            (inbox / "a.txt").write_text("news", encoding="utf-8")
+            state_dir = pushrelay._inbox_state_dir(inbox)
+            state_dir.mkdir()
+            orphan = pushrelay._state_path(state_dir, "archived.txt")
+            orphan.write_text("{}", encoding="utf-8")
+            real_read_text = Path.read_text
+
+            def deny_orphan_read(path_self, *args, **kwargs):
+                if path_self == orphan:
+                    raise PermissionError("denied")
+                return real_read_text(path_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", deny_orphan_read):
+                with mock.patch.object(
+                    pushrelay, "fetch_access_token", return_value=("tok", 7200)
+                ):
+                    with mock.patch.object(
+                        pushrelay, "_send_group_payload",
+                        return_value={"id": "m", "timestamp": "t"},
+                    ) as send:
+                        with redirect_stderr(io.StringIO()) as err:
+                            stats = pushrelay.drain_inbox(
+                                "app", "secret", [("g1", "G1"), ("g2", "G2")],
+                                inbox_dir=str(inbox), sent_dir=str(sent),
+                                failed_dir=str(failed), limit=5, interval=0,
+                            )
+            self.assertEqual(stats["sent"], 1)
+            self.assertEqual(stats.get("errors"), 1)
+            self.assertTrue(pushrelay._target_binding_path(state_dir).exists())
+            self.assertTrue(orphan.exists())
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("已保留", err.getvalue())
+
     def test_terminal_failure_archive_does_not_need_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox, sent, failed = self._dirs(tmp)
@@ -1569,11 +1762,12 @@ class DrainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / ".inbox.pushrelay-state"
             digest = pushrelay._content_digest("news")
-            pushrelay._save_state(state_dir, "a.txt", digest, (4, 100), ["G1"], {"G1"})
+            pushrelay._save_state(state_dir, "a.txt", digest, (4, 100, 7, 8, 9),
+                                  ["G1"], {"G1"})
             err = io.StringIO()
             with redirect_stderr(err):
                 sent, rejected, failed, changed, unreadable = pushrelay._load_state(
-                    state_dir, "a.txt", digest, (4, 200), ["G1"]
+                    state_dir, "a.txt", digest, (4, 200, 7, 8, 9), ["G1"]
                 )
             self.assertEqual(sent, set())
             self.assertEqual(rejected, set())
@@ -1582,14 +1776,59 @@ class DrainTests(unittest.TestCase):
             self.assertFalse(unreadable)
             self.assertIn("不匹配", err.getvalue())
 
+    def test_reused_inbox_name_with_same_content_and_mtime_starts_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, sent, failed = self._dirs(tmp)
+            message = inbox / "a.txt"
+            message.write_text("news", encoding="utf-8")
+            targets = [("g1", "G1"), ("g2", "G2")]
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay,
+                    "_send_group_payload",
+                    side_effect=[
+                        {"id": "m1", "timestamp": "t1"},
+                        pushrelay.PushError("net", retryable=True),
+                    ],
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        stats1 = pushrelay.drain_inbox(
+                            "app", "secret", targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual(stats1["deferred"], 1)
+            old_stat = message.stat()
+            state_path = pushrelay._state_path(pushrelay._inbox_state_dir(inbox), "a.txt")
+            self.assertTrue(state_path.exists())
+            sent.mkdir()
+            os.replace(message, sent / "a.txt")
+            message.write_text("news", encoding="utf-8")
+            os.utime(message, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            self.assertEqual(message.read_text(encoding="utf-8"), "news")
+            self.assertEqual(message.stat().st_mtime_ns, old_stat.st_mtime_ns)
+
+            with mock.patch.object(pushrelay, "fetch_access_token", return_value=("tok", 7200)):
+                with mock.patch.object(
+                    pushrelay, "_send_group_payload",
+                    return_value={"id": "m2", "timestamp": "t2"},
+                ) as send:
+                    with redirect_stderr(io.StringIO()):
+                        stats2 = pushrelay.drain_inbox(
+                            "app", "secret", targets, inbox_dir=str(inbox),
+                            sent_dir=str(sent), failed_dir=str(failed), limit=5, interval=0,
+                        )
+            self.assertEqual([call.args[1] for call in send.call_args_list], ["G1", "G2"])
+            self.assertEqual(stats2["sent"], 1)
+            self.assertFalse(state_path.exists())
+
     def test_load_state_detects_target_set_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / ".inbox.pushrelay-state"
             digest = pushrelay._content_digest("news")
-            pushrelay._save_state(state_dir, "a.txt", digest, (4, 100),
+            pushrelay._save_state(state_dir, "a.txt", digest, (4, 100, 7, 8, 9),
                                   ["G1", "G2"], {"G1"})
             sent, rejected, failed, changed, unreadable = pushrelay._load_state(
-                state_dir, "a.txt", digest, (4, 100), ["G1"]
+                state_dir, "a.txt", digest, (4, 100, 7, 8, 9), ["G1"]
             )
         self.assertEqual(sent, set())
         self.assertEqual(rejected, set())
@@ -1606,6 +1845,7 @@ class DrainTests(unittest.TestCase):
                 json.dumps({
                     "file": "a.txt", "content_sha256": digest,
                     "file_size": 4, "file_mtime_ns": 100,
+                    "file_dev": 7, "file_ino": 8, "file_ctime_ns": 9,
                     "targets": ["G1"], "sent": "not-a-list", "failed": False,
                 }),
                 encoding="utf-8",
@@ -1613,7 +1853,7 @@ class DrainTests(unittest.TestCase):
             err = io.StringIO()
             with redirect_stderr(err):
                 sent, rejected, failed, changed, unreadable = pushrelay._load_state(
-                    state_dir, "a.txt", digest, (4, 100), ["G1"]
+                    state_dir, "a.txt", digest, (4, 100, 7, 8, 9), ["G1"]
                 )
             self.assertEqual(sent, set())
             self.assertEqual(rejected, set())

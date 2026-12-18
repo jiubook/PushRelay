@@ -176,7 +176,8 @@ MCTTK 的群通知功能（`notify.enabled`）在 B 站专栏审核通过后，�
     全部群成功才移入 `sent/`；出现平台业务错误（不可重试）时整条消息移入 `failed/`（其他群仍会继续尝试）；
     网络错误 / 429 / 5xx 时留在 `inbox/`。已成功的群和已被明确拒绝的群都会记录在状态文件里，
     下一轮跳过它们、只补发尚未完成的目标，不会重复发给已成功或已明确拒绝的群。
-    若移入 `failed/` 也失败，下一轮只补归档、不再重发。
+    该跳过保证只对已成功写入且仍与当前消息匹配的进度记录成立；进度写入失败或在落盘前中断时，
+    下一轮可能再次尝试该目标。若移入 `failed/` 也失败，下一轮只补归档、不再重发。
     详见 [inbox 约定](#inbox-约定)。
 - 使用 `groups` 的任务生成 crontab 时会读取 `--config` 中的 `groups` 解析目标（即使数组只有一个元素也校验）：
   未知群名或非法 openid 直接报错；旧版 `group` 单群任务仍在运行时解析。
@@ -188,8 +189,10 @@ MCTTK 的群通知功能（`notify.enabled`）在 B 站专栏审核通过后，�
 - 多个队列也不要共用 `sent` / `failed` 目录，避免并发归档同名文件时互相覆盖（这条不做强制校验）。
 - 修改 `config.json` 中群名称对应的 QQ 群会影响同一 inbox 的全部文件（包括待重试文件）以及仍持有
   旧映射的 `drain` 进程。变更前先停止定时任务并确认所有 `drain` 进程已退出（例如
-  `docker compose stop pushrelay`，再确认没有手动 `docker compose run`），然后修改映射并启动；
-  不要只以 inbox 为空作为安全依据。
+  `docker compose stop pushrelay`，再确认没有手动 `docker compose run`）；若目标 openid 集合发生变化，
+  还必须按下方 inbox 绑定说明中的更换接收群步骤先核对待重试消息/状态并删除旧 `targets` 绑定
+  （绑定不会因为 inbox 为空而消失），
+  然后修改映射并启动；不要只以 inbox 为空作为安全依据。
 - `limit: 0` 会一次发完所有积压；`limit` 或群数量较大、`interval` 较长时，单批耗时也可能超过 access_token
   有效期（约 2 小时），导致后续消息因 token 过期进入 `failed/`。建议保持较小的 `limit` 与 `interval`
   （如默认 `5` / `1` 秒）分批发送，并留意 Bot 维度与单群频控。
@@ -218,16 +221,19 @@ python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
 - 单群任务：成功发送移入 `sent/`；平台业务 `err_code` 或内容问题（空文件、非法 UTF-8）移入 `failed/`；
   网络错误 / HTTP 429 / 5xx 留在 `inbox/` 等下一轮重试。
 - 多群任务：每条消息依次发给所有目标群。全部群成功才移入 `sent/`；任一平台业务 `err_code`
-  不可重试时整条消息移入 `failed/`（其他群仍会继续尝试发送）；仅网络错误 / HTTP 429 / 5xx 时
-  留在 `inbox/`，已成功的群记录到状态文件，下一轮只补发剩余群。不可重试的群也会立即写入状态，
-  进程中断恢复后跳过该群并继续尝试尚未完成的目标，最终仍归档到 `failed/`。
+  不可重试时整条消息移入 `failed/`（其他群仍会继续尝试发送；若拒绝决定无法写入状态，则停止后续目标
+  并直接按失败归档）；仅网络错误 / HTTP 429 / 5xx 时留在 `inbox/`，已成功的群记录到状态文件，
+  下一轮只补发剩余群。不可重试的群也会立即写入状态，进程中断恢复后跳过该群并继续尝试尚未完成的目标，
+  最终仍归档到 `failed/`。跳过只在进度已成功写入且仍与当前消息匹配时成立；写入失败或在落盘前中断时，
+  下一轮可能再次尝试该群。
 - 若「不可重试失败」后移入 `failed/` 本身失败，状态文件会记录终态失败；下一轮只重试将该消息移入
   `failed/`，不再向任何群重发。
 - 读取失败（权限不足、不是普通文件等）会报错并把文件留在 inbox；归档失败同样报错并留在 inbox。
   特别是「已发送但移入 `sent/` 失败」会输出 stderr 且以非 0 退出，下一轮会按状态文件补归档，避免重复发送。
 - 多群部分进度与终态保存在 inbox 同级目录的 `.<inbox 目录名>.pushrelay-state/`：消息状态文件名是
   消息文件名的哈希（避免长文件名超过单级目录项长度限制，并支持 POSIX 上非 UTF-8 文件名），内容记录
-  原文件名、文件大小与 mtime、消息内容哈希、目标群集合、已成功 openid、已明确拒绝 openid 与是否终态失败。
+  原文件名、文件大小与 mtime、设备/inode/ctime 文件实例身份、消息内容哈希、目标群集合、已成功 openid、
+  已明确拒绝 openid 与是否终态失败。归档残留回执不会匹配同名同内容的新文件（文件实例身份不同）。
   每成功一个群、或收到不可重试拒绝时都会立即写入进度；单群任务出现「已发送但归档失败」或终态失败时
   也会写入；消息移出 inbox 后自动清理。状态文件损坏、格式不兼容，或文件身份/内容已变化时输出 warn 并按
   未发送处理（可能重复发送），确认损坏的状态文件会在下一轮启动时被清理；因权限等 `OSError`
@@ -235,8 +241,9 @@ python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
 - 状态目录和 `targets` 绑定位于共享挂载中，状态会被当作「已送达」的依据；请确保只有 pushrelay 进程与
   受信任的运维者能写入该目录或绑定文件，否则可能被用来跳过发送或影响归档判定。
 - inbox 级目标群绑定保存在同目录的 `targets` 文件：多群任务首次非 dry-run `drain` 时，如果本次目标
-  数量大于 1，会先检查 inbox 内仍存在的消息状态；若状态记录了不同的目标群集合，本轮直接报错且不写入
-  新绑定（用原目标集合重试即可），确认无冲突后才把目标 openid 集合写入绑定；之后该 inbox 的每次
+  数量大于 1，会先检查 inbox 内仍待处理消息对应的状态（不受单次 `limit` 限制；归档后残留或无关的
+  状态文件不参与判断）；若有效状态记录了不同的目标群集合，本轮直接报错且不写入新绑定（用原目标集合
+  重试即可），确认无冲突后才把目标 openid 集合写入绑定；之后该 inbox 的每次
   `drain`（包括手动单群调用）都必须与绑定集合完全一致；不一致会直接报错，本轮不发送也不归档任何消息，
   消息与状态保留。绑定不随消息归档删除，也不会被过期状态清理；`crontab` 生成阶段不检查已有绑定，
   变更目标后会在运行期首次 `drain` 报错。
@@ -271,7 +278,7 @@ docker compose run --rm pushrelay send --dry-run --group daily --text "hello"
 # 真实发送（有对外副作用，先确认）
 docker compose run --rm pushrelay send --group daily --text "hello"
 
-# 只预览 inbox：不联网、不移动文件
+# 只预览单群 inbox：不联网、不移动文件（默认示例 inbox 已绑定 daily 和 news，不能只传 daily）
 docker compose run --rm pushrelay drain --dry-run --group daily
 # 多群任务：重复 --group，把同一条 inbox 消息发给多个群
 docker compose run --rm pushrelay drain --dry-run --group daily --group news
@@ -387,9 +394,9 @@ python pushrelay.py crontab --jobs data\jobs.json --config data\config.json
 
 - 成功发送：`ok group=<群名或 openid> id=<消息ID> timestamp=<时间戳>`；`drain` 还会带
   `file=<文件名>`，多群任务每个成功群各输出一行。
-- `drain` 结束：`drain: 共 N 条，已发 X，失败 Y，待重试 Z`；状态清理/删除失败时追加 `，状态错误 E`，
+- `drain` 结束：`drain: 共 N 条，已发 X，失败 Y，待重试 Z`；状态读取/保存/清理/删除失败时追加 `，状态错误 E`，
   有失败、待重试或状态错误时退出码为 `1`，否则为 `0`。
-- inbox 为空输出 `drain: inbox 为空` 并返回 `0`（若同时存在状态清理错误则输出
+- inbox 为空输出 `drain: inbox 为空` 并返回 `0`（若同时存在状态读取/保存/清理/删除错误则输出
   `drain: inbox 为空，状态错误 E` 并返回 `1`）；锁被占用输出跳过提示并返回 `0`。
 - 预期失败统一向 stderr 输出 `error: ...`（或 `error file=<文件名>: ...`）；多群任务的发送错误带
   `group=<群名>`，例如 `error group=news file=<文件名>: ...`；真实调用出现失败或待重试时返回非 0。

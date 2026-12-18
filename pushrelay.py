@@ -386,6 +386,31 @@ def _content_digest(content):
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def _file_identity(file_stat):
+    """返回消息文件实例身份：大小、mtime、设备、inode 与 ctime。
+
+    仅用大小/mtime 无法区分归档残留回执与同名同内容的新消息；inode/ctime 变化即视为新实例。
+    """
+    return (
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_ctime_ns,
+    )
+
+
+def _state_identity_matches(data, content_digest, file_identity):
+    return (
+        data.get("content_sha256") == content_digest
+        and data.get("file_size") == file_identity[0]
+        and data.get("file_mtime_ns") == file_identity[1]
+        and data.get("file_dev") == file_identity[2]
+        and data.get("file_ino") == file_identity[3]
+        and data.get("file_ctime_ns") == file_identity[4]
+    )
+
+
 def _display_name(name):
     """把可能含 surrogateescape 或控制字符的文件名/标签转成安全单行文本。"""
     text = name.encode("utf-8", errors="backslashreplace").decode("utf-8")
@@ -429,9 +454,7 @@ def _load_state(state_dir, filename, content_digest, file_identity, target_openi
               file=sys.stderr)
         return set(), set(), False, False, False
     if (data.get("file") != filename
-            or data.get("content_sha256") != content_digest
-            or data.get("file_size") != file_identity[0]
-            or data.get("file_mtime_ns") != file_identity[1]):
+            or not _state_identity_matches(data, content_digest, file_identity)):
         print(f"warn file={_display_name(filename)}: 多群发送状态与当前消息不匹配，丢弃旧进度",
               file=sys.stderr)
         return set(), set(), False, False, False
@@ -466,6 +489,9 @@ def _save_state(state_dir, filename, content_digest, file_identity, target_openi
                 "content_sha256": content_digest,
                 "file_size": file_identity[0],
                 "file_mtime_ns": file_identity[1],
+                "file_dev": file_identity[2],
+                "file_ino": file_identity[3],
+                "file_ctime_ns": file_identity[4],
                 "targets": sorted(set(target_openids)),
                 "sent": sorted(sent_openids),
                 "rejected": sorted(rejected_openids),
@@ -516,7 +542,7 @@ def _remove_state_and_note(state_dir, filename, stats):
         stats["errors"] = stats.get("errors", 0) + 1
 
 
-def _cleanup_stale_states(inbox, state_dir):
+def _cleanup_stale_states(inbox, state_dir, failed_paths=None):
     """清理过期状态与崩溃残留的临时文件，返回读取或删除失败数。"""
     state_dir = Path(state_dir)
     if not state_dir.is_dir():
@@ -534,6 +560,8 @@ def _cleanup_stale_states(inbox, state_dir):
             except OSError as exc:
                 print(f"warn state={entry.name}: 清理临时状态失败: {exc}", file=sys.stderr)
                 failures += 1
+                if failed_paths is not None:
+                    failed_paths.add(entry)
             continue
         if entry.suffix != ".json":
             continue
@@ -542,6 +570,8 @@ def _cleanup_stale_states(inbox, state_dir):
         except OSError as exc:
             print(f"warn state={entry.name}: 读取状态文件失败，已保留: {exc}", file=sys.stderr)
             failures += 1
+            if failed_paths is not None:
+                failed_paths.add(entry)
             continue
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(f"warn state={entry.name}: 状态文件无法读取，已删除: {exc}", file=sys.stderr)
@@ -560,6 +590,8 @@ def _cleanup_stale_states(inbox, state_dir):
         except OSError as exc:
             print(f"warn state={entry.name}: 清理过期状态失败: {exc}", file=sys.stderr)
             failures += 1
+            if failed_paths is not None:
+                failed_paths.add(entry)
     return failures
 
 
@@ -605,35 +637,29 @@ def _save_target_binding(state_dir, target_openids):
 
 
 def _retained_state_conflict(inbox, state_dir, target_openids):
-    """检查仍留在 inbox 的消息状态是否记录了不同的目标群集合。
+    """检查仍待处理的 inbox 消息状态是否记录了不同的目标群集合。
 
-    只比较与当前消息内容/文件身份匹配的有效状态；返回冲突消息的文件名或 None。
-    状态目录/状态文件/消息读取失败时报错，避免在无法确认时写入新的 inbox 绑定。
+    只读取当前待处理消息对应的状态路径，不受发送 limit 限制；归档后残留或无关的状态
+    文件不参与判断。与消息内容/文件身份匹配的有效状态若目标集合不同则返回消息文件名；
+    待处理消息的状态读取失败时报错，避免在无法确认时写入新的 inbox 绑定。
     """
-    state_dir = Path(state_dir)
-    if not state_dir.is_dir():
-        return None
-    try:
-        entries = list(state_dir.iterdir())
-    except OSError as exc:
-        raise PushError(f"读取多群发送状态目录失败: {state_dir}: {exc}")
-    inbox = Path(inbox)
-    for entry in entries:
-        if entry.suffix != ".json":
+    for message in _inbox_files(inbox, 0):
+        state_file = _state_path(state_dir, message.name)
+        try:
+            raw = state_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PushError(
+                f"读取消息发送状态失败: {_display_name(str(state_file))}: {exc}"
+            )
+        except UnicodeDecodeError:
             continue
         try:
-            data = json.loads(entry.read_text(encoding="utf-8"))
-        except OSError as exc:
-            raise PushError(f"读取消息发送状态失败: {_display_name(str(entry))}: {exc}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = json.loads(raw)
+        except json.JSONDecodeError:
             continue
-        if not isinstance(data, dict):
-            continue
-        filename = data.get("file")
-        if not isinstance(filename, str) or Path(filename).name != filename:
-            continue
-        message = inbox / filename
-        if message.is_symlink() or not message.is_file():
+        if not isinstance(data, dict) or data.get("file") != message.name:
             continue
         try:
             content = _read_inbox_text(message)
@@ -642,9 +668,9 @@ def _retained_state_conflict(inbox, state_dir, target_openids):
             continue
         except OSError as exc:
             raise PushError(f"核对消息状态时读取失败: {_display_name(str(message))}: {exc}")
-        if (data.get("content_sha256") != _content_digest(content)
-                or data.get("file_size") != message_stat.st_size
-                or data.get("file_mtime_ns") != message_stat.st_mtime_ns):
+        if not _state_identity_matches(
+            data, _content_digest(content), _file_identity(message_stat)
+        ):
             continue
         sent = data.get("sent")
         rejected = data.get("rejected", [])
@@ -659,7 +685,7 @@ def _retained_state_conflict(inbox, state_dir, target_openids):
                 or not all(isinstance(value, str) for value in state_targets)):
             continue
         if set(state_targets) != set(target_openids):
-            return filename
+            return message.name
     return None
 
 
@@ -696,7 +722,7 @@ def _print_send_errors(path, errors, *, multi, keep_in_inbox):
 
 
 def _drain_one(path, token_provider, targets, *, sent_dir, failed_dir, state_dir, timeout,
-               stats, pacer):
+               stats, pacer, state_error_paths):
     """处理单个 inbox 文件：逐个目标群发送，全部成功才归档到 sent。
 
     部分群暂时失败时把已成功的群写入状态文件并保留在 inbox，下一轮只补发剩余群；
@@ -736,7 +762,7 @@ def _drain_one(path, token_provider, targets, *, sent_dir, failed_dir, state_dir
               file=sys.stderr)
         return
     content_digest = _content_digest(content)
-    file_identity = (file_stat.st_size, file_stat.st_mtime_ns)
+    file_identity = _file_identity(file_stat)
     multi = len(targets) > 1
     target_openids = sorted({group_openid for _label, group_openid in targets})
     (sent_openids, rejected_openids, terminal_failed, targets_changed,
@@ -745,6 +771,10 @@ def _drain_one(path, token_provider, targets, *, sent_dir, failed_dir, state_dir
     )
     if state_unreadable:
         stats["failed"] += 1
+        state_file = _state_path(state_dir, path.name)
+        if state_file not in state_error_paths:
+            stats["errors"] = stats.get("errors", 0) + 1
+            state_error_paths.add(state_file)
         return
     if targets_changed:
         # 目标群集合变化时不能按旧进度补发或归档，否则会漏发并删除进度；留给人工确认后处理
@@ -782,9 +812,11 @@ def _drain_one(path, token_provider, targets, *, sent_dir, failed_dir, state_dir
             if not exc.retryable:
                 # 明确拒绝的目标也要立即落盘，进程中断后恢复时不应再次请求它
                 rejected_openids.add(group_openid)
-                _try_save_state(state_dir, path.name, content_digest, file_identity,
-                                target_openids, sent_openids, stats,
-                                rejected_openids=rejected_openids)
+                if not _try_save_state(state_dir, path.name, content_digest, file_identity,
+                                       target_openids, sent_openids, stats,
+                                       rejected_openids=rejected_openids):
+                    # 拒绝决定无法落盘时不再继续请求后续目标，直接按失败归档
+                    break
             continue
         sent_openids.add(group_openid)
         sent_results.append((group_label, result))
@@ -800,8 +832,12 @@ def _drain_one(path, token_provider, targets, *, sent_dir, failed_dir, state_dir
         # 业务错误不可重试，整条消息归档失败；已成功的群进度只在归档失败时还需保留
         _print_send_errors(path, errors, multi=multi, keep_in_inbox=False)
         if rejected_openids and not errors:
-            print(f"error file={_display_name(path.name)}: 上次存在不可重试发送失败，"
-                  "本轮只补归档到 failed", file=sys.stderr)
+            if sent_results:
+                print(f"error file={_display_name(path.name)}: 上次存在不可重试发送失败，"
+                      "本轮补发剩余目标后仍归档到 failed", file=sys.stderr)
+            else:
+                print(f"error file={_display_name(path.name)}: 上次存在不可重试发送失败，"
+                      "本轮只补归档到 failed", file=sys.stderr)
         try:
             _move_file(path, failed_dir)
         except OSError as exc:
@@ -910,7 +946,8 @@ def drain_inbox(app_id, client_secret, group_targets, *, inbox_dir=DEFAULT_INBOX
                 f"inbox 已绑定目标群集合与当前任务不一致；请停止 drain 后确认并删除绑定文件 "
                 f"{_target_binding_path(state_dir)} 或恢复原目标群"
             )
-        cleanup_errors = _cleanup_stale_states(inbox, state_dir)
+        state_error_paths = set()
+        cleanup_errors = _cleanup_stale_states(inbox, state_dir, state_error_paths)
         if binding is None and len(target_openids) > 1:
             conflict = _retained_state_conflict(inbox, state_dir, target_openids)
             if conflict is not None:
@@ -943,6 +980,7 @@ def drain_inbox(app_id, client_secret, group_targets, *, inbox_dir=DEFAULT_INBOX
                 path, get_token, targets,
                 sent_dir=sent_dir, failed_dir=failed_dir, state_dir=state_dir,
                 timeout=timeout, stats=stats, pacer=pacer,
+                state_error_paths=state_error_paths,
             )
         return stats
     finally:
@@ -1232,7 +1270,10 @@ def cmd_crontab(args):
 
 def cmd_drain(args):
     config = load_config(resolve_config_path(args.config))
-    if args.group_openid:
+    if args.group and args.group_openid == [""]:
+        # 兼容旧脚本的 --group-openid= 空值：只有一个空值时回退到群名，其他情况仍报错
+        targets = resolve_groups(config, args.group, None)
+    elif args.group_openid:
         # 沿用旧版：显式 openid 优先于 --group，避免已有脚本同时传两者时直接失败
         targets = resolve_groups(config, None, args.group_openid)
     else:

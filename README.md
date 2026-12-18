@@ -20,7 +20,7 @@
 
 pushrelay 用 QQ 机器人开放平台的 `AppID` + `AppSecret`，把「按时间往群里发一条纯文本消息」这件事做小：
 
-- 一次 cron 调用发一条，或者扫描共享 inbox 逐条发送并归档
+- 一次 cron 调用发一条，或者扫描共享 inbox 逐条发送并归档；`jobs.json` 用 `groups` 可把同一条消息发给多个群
 - **不做对话、不接 AI、不做常驻轮询**
 - 运行时只用 Python 标准库，容器基于 `python:3.13-alpine`（定时由 busybox `crond` 提供）
 - 目标群、凭据、发送节奏都在 pushrelay 侧配置
@@ -54,6 +54,7 @@ flowchart LR
 
 一次 cron 调用由容器内 busybox `crond` 触发：文本任务走 `send`（读 `messageFile` 发一条），inbox 任务走
 `drain`（按文件名排序逐条发送，单次条数与间隔可配）。同一 inbox 的 `drain` 用文件锁互斥，重叠的定时 / 手动调用会跳过。
+inbox 多群任务由同一个 `drain` 把每条消息依次发给所有目标群，全部成功才归档；message 多群任务则为每个群生成一条 `send`。
 
 ## 核心特性
 
@@ -61,11 +62,13 @@ flowchart LR
 
 - 主动发送纯文本群消息（`msg_type=0`）
 - `jobs.json` 配 cron，容器内 `TZ=Asia/Shanghai` 按东八区时间触发
+- 任务可用 `group` 指定一个群，或用 `groups` 一次指定多个群共享同一条消息
 - 仅对网络错误 / HTTP 429 / 5xx 有限重试；业务 `err_code` 不重试，原样输出并失败退出
 
 ### 队列与可靠投递
 
 - `drain` 扫描共享 inbox：发送成功移入 `sent/`，业务错误移入 `failed/`，网络错误留在 `inbox/` 等下一轮
+- 多群 inbox 任务部分成功时用 inbox 同级的状态文件记录进度，下一轮只补发剩余群，不重复发给已成功的群；首次目标数为多群的真实 drain 会把 inbox 绑定到目标群集合，后续手动/任务目标不一致会报错并保留消息
 - 跳过符号链接、`.` 开头的临时文件和非 `.txt` 文件；非法 UTF-8 或空文件移入 `failed/`
 - 归档重名时加时间戳后缀，不覆盖历史文件；`inbox` 与 `sent` / `failed` 不能是同一目录
 - 文件锁按 inbox 独立，锁文件是 inbox 同级目录的 `.<inbox 目录名>.pushrelay-drain.lock`
